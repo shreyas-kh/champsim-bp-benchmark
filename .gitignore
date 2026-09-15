@@ -6,4 +6,9 @@ bin/
 vcpkg_installed/
 .csconfig/
 _configuration.mk
+vcpkg/
 *.o
+*.d
+**/__pycache__/
+*.pyc
+.vscode/

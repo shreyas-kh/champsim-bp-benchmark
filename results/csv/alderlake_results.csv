@@ -1,0 +1,13 @@
+Predictor,Benchmark,IPC,Accuracy,MPKI,ROB_At_Mispredict
+bimodal,600.perlbench_s-210B,1.232,97.49,3.477,131
+bimodal,602.gcc_s-734B,0.3667,94.65,12.69,14.94
+bimodal,605.mcf_s-472B,0.2821,98.34,1.968,182.8
+gshare,600.perlbench_s-210B,1.268,98.02,2.739,171.2
+gshare,602.gcc_s-734B,0.577,99.85,0.3496,39.81
+gshare,605.mcf_s-472B,0.2723,97.63,2.806,142.8
+hashed_perceptron,600.perlbench_s-210B,1.357,99.15,1.176,271.9
+hashed_perceptron,602.gcc_s-734B,0.5774,99.87,0.3106,45.36
+hashed_perceptron,605.mcf_s-472B,0.2986,99.02,1.159,229
+tage_sc_l,600.perlbench_s-210B,1.372,99.37,0.8723,259.4
+tage_sc_l,602.gcc_s-734B,0.578,99.88,0.2768,48.39
+tage_sc_l,605.mcf_s-472B,0.3019,99.17,0.9873,236
