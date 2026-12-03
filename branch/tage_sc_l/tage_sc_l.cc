@@ -10,6 +10,35 @@ using namespace std;
 #include "instruction.h"
 #include "tage_sc_l.h"
 
+// ---- TP_PROBE_V2: per-prediction TAGE-SC-L internals for branch classification ----
+#include <cstdint>
+#include <cstdio>
+#pragma pack(push, 1)
+struct tp_rec {
+  uint32_t seq;       // index of this conditional branch since measuring started
+  uint32_t instr;     // fetched-instruction count when it was predicted
+  uint64_t pc;
+  uint64_t stolen_by; // PC that took over this branch's previous provider entry (0 = none)
+  uint64_t victim_pc; // first PC whose entry this branch's allocation replaced (0 = none/unknown)
+  int16_t lsum;       // statistical-corrector sum
+  int16_t thres;      // statistical-corrector threshold
+  int8_t prov_ctr;    // provider (longest-match) entry counter
+  int8_t alt_ctr;     // alternate entry counter (0 if alt is the bimodal table)
+  uint8_t prov_u;     // provider useful bits
+  uint8_t hitbank;    // provider bank (0 = bimodal fallback)
+  uint8_t altbank;    // alternate bank
+  uint8_t n_alloc;    // entries this branch allocated on update
+  uint16_t flags;     // see FLAG_* in read_probe.py
+};
+struct tp_lite {       // CHAMPSIM_PROBE_LITE=1: just enough to compare two runs
+  uint32_t pc_lo;
+  uint16_t flags;
+};
+#pragma pack(pop)
+static_assert(sizeof(tp_rec) == 44, "tp_rec must be 44 bytes");
+static_assert(sizeof(tp_lite) == 6, "tp_lite must be 6 bytes");
+// ---- end TP_PROBE_V2 record type ----
+
 #define BORNTICK 1024
 // To get the predictor storage budget on stderr  uncomment the next line
 // #define PRINTSIZE
@@ -237,7 +266,10 @@ int SizeTable[NHIST + 1];
 #define MINHIST 6 // not optimized so far
 #define MAXHIST 3000
 
-#define LOGG 10 /* logsize of the  banks in the  tagged TAGE tables */
+#ifndef TAGE_SCALE
+#define TAGE_SCALE 0 // TP_PROBE_V2: build_variants.sh sets 4 for a 16x-larger TAGE
+#endif
+#define LOGG (10 + TAGE_SCALE) /* logsize of the banks in the tagged TAGE tables */
 #define TBITS \
   8 // minimum width of the tags  (low history lengths), +4 for high history
     // lengths
@@ -248,7 +280,7 @@ bool HighConf;
 
 #define NNN 1       // number of extra entries allocated on a TAGE misprediction (1+NNN)
 #define HYSTSHIFT 2 // bimodal hysteresis shared by 4 entries
-#define LOGB 13     // log of number of entries in bimodal predictor
+#define LOGB (13 + TAGE_SCALE) // log of number of entries in bimodal predictor
 
 #define PHISTWIDTH 27 // width of the path history used in TAGE
 #define UWIDTH \
@@ -1396,9 +1428,286 @@ public:
     }
   }
 #endif
+public:
+  // ---- TP_PROBE_V2 accessors. Read-only: they never change predictor state. ----
+  void tp_fill(tp_rec& r, const void*& prov)
+  {
+    r.hitbank = (uint8_t)HitBank;
+    r.altbank = (uint8_t)AltBank;
+    prov = nullptr;
+    if (HitBank > 0) {
+      prov = (const void*)&gtable[HitBank][GI[HitBank]];
+      r.prov_ctr = (int8_t)gtable[HitBank][GI[HitBank]].ctr;
+      r.prov_u = (uint8_t)gtable[HitBank][GI[HitBank]].u;
+    }
+    if (AltBank > 0)
+      r.alt_ctr = (int8_t)gtable[AltBank][GI[AltBank]].ctr;
+    int l = LSUM, t = THRES;
+    r.lsum = (int16_t)(l > 32767 ? 32767 : (l < -32768 ? -32768 : l));
+    r.thres = (int16_t)(t > 32767 ? 32767 : (t < -32768 ? -32768 : t));
+    uint16_t f = 0;
+    f |= (uint16_t)(tage_pred ? 1 : 0) << 2;
+    f |= (uint16_t)(LongestMatchPred ? 1 : 0) << 3;
+    f |= (uint16_t)(alttaken ? 1 : 0) << 4;
+    f |= (uint16_t)(pred_inter ? 1 : 0) << 5;
+    f |= (uint16_t)(((WITHLOOP >= 0) && LVALID) ? 1 : 0) << 6;
+    f |= (uint16_t)(predloop ? 1 : 0) << 7;
+    f |= (uint16_t)(HighConf ? 1 : 0) << 8;
+    f |= (uint16_t)(MedConf ? 1 : 0) << 9;
+    f |= (uint16_t)(LowConf ? 1 : 0) << 10;
+    r.flags = f;
+  }
+  int tp_tags(const void** ptr, uint32_t* tag)
+  {
+    int n = 0;
+    for (int i = 1; i <= NHIST; i++)
+      if (NOSKIP[i]) {
+        ptr[n] = (const void*)&gtable[i][GI[i]];
+        tag[n] = (uint32_t)gtable[i][GI[i]].tag;
+        n++;
+      }
+    return n;
+  }
+  // ---- end TP_PROBE_V2 accessors ----
 } predictor;
 
-void tage_sc_l::initialize_branch_predictor() {}
+// ---------------------------------------------------------------------------
+// Branch-level logging for RL predictor development.
+// Enabled by CHAMPSIM_BRANCH_LOG=<path>; completely inert otherwise.
+//
+// Columns:
+//   seq      sequence number (filter out warmup by discarding low seq)
+//   pc       branch instruction address (hex)
+//   type     ChampSim branch_type (2 = BRANCH_CONDITIONAL)
+//   target   branch target address (hex); target<pc implies a backward branch
+//   pred     direction TAGE-SC-L predicted (1 = taken)
+//   actual   direction actually resolved
+//   ghr      global outcome history preceding this branch (hex, 64 bits)
+//   phist    path history: rolling hash of recent branch addresses (hex)
+//
+// ghr captures WHAT happened on recent branches; phist captures WHERE the
+// program came from. Two distinct paths can share an identical outcome
+// pattern, so history-based predictors use both.
+// ---------------------------------------------------------------------------
+#include <cstdlib>
+#include <fstream>
+#include <algorithm>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace
+{
+struct branch_logger {
+  // Full per-branch trace: CHAMPSIM_BRANCH_LOG=<path>
+  std::ofstream out;
+  bool active = false;
+  unsigned long long seq = 0;
+
+  // Optional filter for the full trace: CHAMPSIM_LOG_PCS=<file of hex PCs>.
+  // Empty = log every branch. Histories still advance on every branch.
+  std::unordered_set<unsigned long long> pc_filter;
+
+  // Per-PC summary: CHAMPSIM_BRANCH_SUMMARY=<path>
+  // One row per conditional branch PC (executions, taken, TAGE direction
+  // mispredictions), written at exit and sorted by mispredictions.
+  struct pc_stats {
+    unsigned long long exec = 0, taken = 0, mispred = 0;
+  };
+  std::unordered_map<unsigned long long, pc_stats> summary;
+  std::string summary_path;
+  bool summary_active = false;
+
+  // Warmup exclusion: CHAMPSIM_LOG_SKIP=<instructions>
+  // predict_branch() runs once per fetched instruction, so counting calls
+  // gives an instruction count. Fetch runs slightly ahead of retirement,
+  // so the boundary is exact to within a few hundred instructions.
+  unsigned long long instr = 0, skip = 0;
+
+  // Histories advance from the start so they are valid once recording begins.
+  unsigned long long ghr = 0, phist = 0;
+
+  void init()
+  {
+    if (const char* s = std::getenv("CHAMPSIM_LOG_SKIP"))
+      skip = std::strtoull(s, nullptr, 10);
+    if (const char* f = std::getenv("CHAMPSIM_LOG_PCS")) {
+      std::ifstream in(f);
+      std::string line;
+      while (std::getline(in, line))
+        if (!line.empty())
+          pc_filter.insert(std::stoull(line, nullptr, 16));
+    }
+    if (const char* p = std::getenv("CHAMPSIM_BRANCH_LOG")) {
+      out.open(p);
+      if (out.is_open()) {
+        out << "seq,pc,type,target,pred,actual,ghr,phist\n";
+        active = true;
+      }
+    }
+    if (const char* p = std::getenv("CHAMPSIM_BRANCH_SUMMARY")) {
+      summary_path = p;
+      summary_active = true;
+    }
+  }
+
+  void tick() { ++instr; }
+
+  void record(unsigned long long pc, unsigned long long target, unsigned char type, bool pred, bool actual)
+  {
+    if (!active && !summary_active)
+      return; // zero cost when logging is off
+
+    const bool measuring = instr > skip;
+
+    if (measuring && active && (pc_filter.empty() || pc_filter.count(pc))) {
+      out << std::dec << seq << ',' << std::hex << pc << ',' << std::dec << (unsigned)type << ',' << std::hex << target << ',' << std::dec
+          << (pred ? 1 : 0) << ',' << (actual ? 1 : 0) << ',' << std::hex << ghr << ',' << phist << std::dec << '\n';
+      ++seq;
+    }
+
+    if (measuring && summary_active && type == BRANCH_CONDITIONAL) {
+      pc_stats& s = summary[pc];
+      ++s.exec;
+      s.taken += actual ? 1 : 0;
+      s.mispred += (pred != actual) ? 1 : 0;
+    }
+
+    if (type == BRANCH_CONDITIONAL) {
+      ghr = (ghr << 1) | (actual ? 1ULL : 0ULL);
+      phist = ((phist << 4) ^ ((pc >> 2) & 0xf)) & 0xffffffffULL;
+    }
+  }
+
+  void write_summary()
+  {
+    std::vector<std::pair<unsigned long long, pc_stats>> rows(summary.begin(), summary.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.mispred > b.second.mispred; });
+
+    std::ofstream f(summary_path);
+    f << "# fetched_instructions=" << instr << " skipped=" << skip << '\n';
+    f << "pc,exec,taken,mispred\n";
+    for (const auto& [pc, s] : rows)
+      f << std::hex << pc << std::dec << ',' << s.exec << ',' << s.taken << ',' << s.mispred << '\n';
+  }
+
+  ~branch_logger()
+  {
+    if (out.is_open())
+      out.close();
+    if (summary_active)
+      write_summary();
+  }
+};
+
+branch_logger champsim_branch_log;
+
+// ---- TP_PROBE_V2 logger: CHAMPSIM_BRANCH_BIN=<path> (CHAMPSIM_PROBE_LITE=1 for 6-byte records) ----
+struct tage_probe {
+  std::FILE* f = nullptr;
+  bool active = false, lite = false;
+  uint32_t seq = 0;
+  unsigned long long allocations = 0, steals = 0, written = 0;
+  std::unordered_map<const void*, uint64_t> owner;      // tagged entry -> PC that allocated it
+  std::unordered_map<uint64_t, const void*> last_prov;  // PC -> entry that provided its last prediction
+  tp_rec cur{};
+  const void* prov = nullptr;
+  const void* ptr_before[NHIST + 1];
+  uint32_t tag_before[NHIST + 1];
+  int n_before = 0;
+
+  void init()
+  {
+    const char* p = std::getenv("CHAMPSIM_BRANCH_BIN");
+    if (p == nullptr)
+      return;
+    f = std::fopen(p, "wb");
+    if (f == nullptr)
+      return;
+    lite = std::getenv("CHAMPSIM_PROBE_LITE") != nullptr;
+    std::fwrite(lite ? "TPV2LITE" : "TPV2FULL", 1, 8, f);
+    active = true;
+  }
+
+  // Call just before UpdatePredictor(): internals still describe this prediction.
+  void before_update(uint64_t pc, bool taken, bool final_pred)
+  {
+    if (!active)
+      return;
+    cur = tp_rec{};
+    predictor.tp_fill(cur, prov);
+    cur.pc = pc;
+    cur.flags |= (uint16_t)((taken ? 1 : 0) | ((final_pred ? 1 : 0) << 1));
+    auto lp = last_prov.find(pc);
+    if (lp != last_prov.end() && lp->second != nullptr) {
+      auto o = owner.find(lp->second);
+      if (o != owner.end() && o->second != pc) {
+        cur.flags |= (uint16_t)(1u << 11); // lost_entry
+        cur.stolen_by = o->second;
+        ++steals;
+      }
+    }
+    if (prov != nullptr) {
+      auto o = owner.find(prov);
+      if (o != owner.end())
+        cur.flags |= (uint16_t)(o->second == pc ? (1u << 13) : (1u << 12)); // provider_self / provider_shared
+    }
+    n_before = predictor.tp_tags(ptr_before, tag_before);
+  }
+
+  // Call just after UpdatePredictor(): detect allocations, then write the record.
+  void after_update(uint64_t pc)
+  {
+    if (!active)
+      return;
+    const void* ptr_after[NHIST + 1];
+    uint32_t tag_after[NHIST + 1];
+    int n = predictor.tp_tags(ptr_after, tag_after);
+    for (int k = 0; k < n && k < n_before; k++) {
+      if (ptr_after[k] == ptr_before[k] && tag_after[k] != tag_before[k]) {
+        uint64_t& o = owner[ptr_after[k]];
+        if (cur.n_alloc == 0)
+          cur.victim_pc = o;
+        if (cur.n_alloc < 255)
+          cur.n_alloc++;
+        o = pc;
+        ++allocations;
+      }
+    }
+    last_prov[pc] = prov;
+    if (champsim_branch_log.instr > champsim_branch_log.skip) {
+      cur.seq = seq++;
+      cur.instr = (uint32_t)champsim_branch_log.instr;
+      if (lite) {
+        tp_lite r{(uint32_t)pc, cur.flags};
+        std::fwrite(&r, sizeof r, 1, f);
+      } else {
+        std::fwrite(&cur, sizeof cur, 1, f);
+      }
+      ++written;
+    }
+  }
+
+  ~tage_probe()
+  {
+    if (f != nullptr) {
+      std::fclose(f);
+      std::fprintf(stderr, "[probe] records=%llu allocations=%llu entry_takeovers=%llu entries_tracked=%zu\n", written, allocations, steals,
+                   owner.size());
+    }
+  }
+};
+
+tage_probe tage_probe_log;
+// ---- end TP_PROBE_V2 logger ----
+} // namespace
+
+void tage_sc_l::initialize_branch_predictor()
+{
+  champsim_branch_log.init();
+  tage_probe_log.init();
+}
 
 bool was_predicted_taken;
 
@@ -1423,13 +1732,18 @@ bool tage_sc_l::predict_branch(champsim::address ip)
   // } else {
   //     return was_predicted_taken = true;
   // }
+  champsim_branch_log.tick();
   return was_predicted_taken = predictor.GetPrediction(ip.to<uint64_t>());
 }
 
 void tage_sc_l::last_branch_result(champsim::address ip, champsim::address branch_target, bool taken, uint8_t branch_type)
 {
+  champsim_branch_log.record(ip.to<uint64_t>(), branch_target.to<uint64_t>(), branch_type, was_predicted_taken, taken);
+
   if (branch_type == BRANCH_CONDITIONAL) {
+    tage_probe_log.before_update(ip.to<uint64_t>(), taken, was_predicted_taken);
     predictor.UpdatePredictor(ip.to<uint64_t>(), branch_type, taken, was_predicted_taken, branch_target.to<uint64_t>());
+    tage_probe_log.after_update(ip.to<uint64_t>());
   } else {
     predictor.TrackOtherInst(ip.to<uint64_t>(), branch_type, taken, branch_target.to<uint64_t>());
   }

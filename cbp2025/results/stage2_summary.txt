@@ -1,0 +1,15 @@
+75 traces in results_stage2/, baseline from /Users/shreyas/cbp2025/results_cbp2/
+storage 212830 bits = 25.98 KB, override threshold 4, warmup 5000000
+
+category     n  TAGE MPKI    S2 MPKI    change       rel  misses cut  overrides precision      net TAGE drift  better/worse
+compress     8     2.8826     2.8048   -0.0778    -2.70%      +1.25%      61203     69.8%   +24199    +0.009%    8/0
+fp          14     4.0838     4.0607   -0.0231    -0.57%      +0.62%      66888     59.4%   +12628    +0.100%   13/0
+infra       16     2.6147     2.5926   -0.0221    -0.84%      +0.81%      37864     68.6%   +14104    -0.030%   12/4
+int         37     4.6348     4.5870   -0.0479    -1.03%      +1.29%     269390     67.6%   +94956    +0.056%   32/5
+ALL         75     3.9141     3.8732   -0.0409    -1.05%      +1.12%     435345     66.8%  +145887    +0.042%   65/9
+
+TAGE MPKI = baseline TAGE-SC-L (probe run). S2 MPKI = with stage-2 overrides. Both are means of per-trace MPKI.
+misses cut = (baseline misses - stage-2 misses) / baseline misses, summed over traces.
+precision = overrides that were right / all overrides. net = right - wrong overrides.
+TAGE drift = TAGE's own misses in the stage-2 run vs the baseline run. TAGE's logic is unchanged, but overrides
+change pipeline timing, which changes when TAGE's delayed updates land, so a small drift is expected.

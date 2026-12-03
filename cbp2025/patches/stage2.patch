@@ -1,0 +1,850 @@
+diff --git a/Makefile b/Makefile
+index 1f834fd..c048dfa 100644
+--- a/Makefile
++++ b/Makefile
+@@ -28,6 +28,12 @@ LIBS = -lcbp -lz
+ FLAGS = -std=c++17 -L./lib $(LIBS) $(OPT)
+ CPPFLAGS = -std=c++17 $(OPT)
+ 
++# make STAGE2=1 builds the online stage-2 predictor (stage2.h). Run make clean when switching.
++# (the .o files are built by make's built-in rule, which uses CPPFLAGS, so the define goes there)
++ifeq ($(STAGE2),1)
++CPPFLAGS += -DSTAGE2
++endif
++
+ OBJ = cond_branch_predictor_interface.o my_cond_branch_predictor.o
+ DEPS = cbp.h cond_branch_predictor_interface.h my_cond_branch_predictor.h
+ 
+diff --git a/cond_branch_predictor_interface.cc b/cond_branch_predictor_interface.cc
+index b189157..1f1da45 100644
+--- a/cond_branch_predictor_interface.cc
++++ b/cond_branch_predictor_interface.cc
+@@ -19,6 +19,9 @@
+ #include "lib/sim_common_structs.h"
+ #include "cbp2016_tage_sc_l.h"
+ #include "my_cond_branch_predictor.h"
++#ifdef STAGE2
++#include "stage2.h"
++#endif
+ #include <cassert>
+ 
+ //
+@@ -32,6 +35,9 @@ void beginCondDirPredictor()
+     // setup sample_predictor
+     cbp2016_tage_sc_l.setup();
+     cond_predictor_impl.setup();
++#ifdef STAGE2
++    stage2.setup();
++#endif
+ }
+ 
+ //
+@@ -42,6 +48,9 @@ void beginCondDirPredictor()
+ //
+ void notify_instr_fetch(uint64_t seq_no, uint8_t piece, uint64_t pc, const uint64_t fetch_cycle)
+ {
++#ifdef STAGE2
++    stage2.on_fetch(seq_no, piece, pc);
++#endif
+ }
+ 
+ //
+@@ -55,6 +64,9 @@ bool get_cond_dir_prediction(uint64_t seq_no, uint8_t piece, uint64_t pc, const
+ {
+     const bool tage_sc_l_pred =  cbp2016_tage_sc_l.predict(seq_no, piece, pc);
+     const bool my_prediction = cond_predictor_impl.predict(seq_no, piece, pc, tage_sc_l_pred);
++#ifdef STAGE2
++    return stage2.predict(seq_no, piece, pc, my_prediction, cbp2016_tage_sc_l, MedConf);
++#endif
+     return my_prediction;
+ }
+ 
+@@ -96,7 +108,12 @@ void spec_update(uint64_t seq_no, uint8_t piece, uint64_t pc, InstClass inst_cla
+ 
+     if(inst_class == InstClass::condBranchInstClass)
+     {
++#ifdef STAGE2
++        // TAGE-SC-L gets its own prediction, so it runs exactly as in the baseline
++        cbp2016_tage_sc_l.history_update(seq_no, piece, pc, br_type, stage2.tage_pred(seq_no, piece, pred_dir), resolve_dir, next_pc);
++#else
+         cbp2016_tage_sc_l.history_update(seq_no, piece, pc, br_type, pred_dir, resolve_dir, next_pc);
++#endif
+         cond_predictor_impl.history_update(seq_no, piece, pc, resolve_dir, next_pc);
+     }
+     else
+@@ -137,6 +154,9 @@ void notify_agen_complete(uint64_t seq_no, uint8_t piece, uint64_t pc, const Dec
+ // At the moment, we do not consider updating any other structure, but the contestants are allowed to  update any other predictor state.
+ void notify_instr_execute_resolve(uint64_t seq_no, uint8_t piece, uint64_t pc, const bool pred_dir, const ExecuteInfo& _exec_info, const uint64_t execute_cycle)
+ {
++#ifdef STAGE2
++    stage2.on_execute(seq_no, piece, pc, _exec_info);
++#endif
+     const bool is_branch = is_br(_exec_info.dec_info.insn_class);
+     if(is_branch)
+     {
+@@ -163,6 +183,9 @@ void notify_instr_execute_resolve(uint64_t seq_no, uint8_t piece, uint64_t pc, c
+ // For the sample predictor implementation, we do not leverage commit information
+ void notify_instr_commit(uint64_t seq_no, uint8_t piece, uint64_t pc, const bool pred_dir, const ExecuteInfo& _exec_info, const uint64_t commit_cycle)
+ {
++#ifdef STAGE2
++    stage2.on_commit(seq_no, piece, pc, _exec_info);
++#endif
+ }
+ 
+ //
+@@ -175,4 +198,7 @@ void endCondDirPredictor ()
+ {
+     cbp2016_tage_sc_l.terminate();
+     cond_predictor_impl.terminate();
++#ifdef STAGE2
++    stage2.end();
++#endif
+ }
+diff --git a/probe_gate.h b/probe_gate.h
+new file mode 100644
+index 0000000..f946339
+--- /dev/null
++++ b/probe_gate.h
+@@ -0,0 +1,323 @@
++// probe_gate.h (v2): stage-1 gate + value-prediction logger for the CBP2025 framework.
++// Included by cond_branch_predictor_interface.cc. Does NOT change any prediction.
++//
++// New in v2: a realistic value predictor runs over EVERY instruction that writes a register.
++//   * it predicts at FETCH, from state built only from instructions that already COMMITTED
++//     (no peeking), and is trained at commit
++//   * four predictors per static instruction: last value, stride, 2-delta stride, and an
++//     order-2 context predictor (FCM: the value that followed the same two previous values)
++//   * each has a 3-bit confidence counter (incremented when right, reset when wrong)
++// For every routed conditional branch the log records the two values its condition depends on
++// ("leaves": the compare's operands for a flags branch, otherwise the branch's own source
++// registers), their true values, whether they were ready at prediction time, and what each
++// value predictor had guessed for them, with confidence.
++//
++// Environment variables (unchanged from v1):
++//   CBP_PROBE_LOG=<path>, CBP_PROBE_LOG_ALL=1, CBP_PROBE_SUMMARY=<path>, CBP_PROBE_WARMUP=<instr>
++#pragma once
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <unordered_map>
++#include <vector>
++#include <algorithm>
++#include "lib/sim_common_structs.h"
++
++namespace probe {
++
++constexpr int GATE_N = 32;
++constexpr uint64_t GATE_AGE = 65536;
++constexpr int GATE_ACTIVE = 2;
++constexpr uint8_t CLS_NONE = 255;
++constexpr int RFFLAGS_REG = 64;
++constexpr int NPRED = 4;                 // last, stride, 2-delta, context
++constexpr int FCM_BITS = 18;             // 256K-entry shared context table
++
++static inline uint64_t uid(uint64_t seq, uint8_t piece) { return (seq << 4) | (piece & 0xF); }
++// value-predictor key: the pieces of one instruction write different values, so they get separate entries
++static inline uint64_t vpkey(uint64_t pc, uint8_t piece) { return pc ^ ((uint64_t)piece << 56); }
++static inline uint64_t mix(uint64_t x) { x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33; return x; }
++
++// ---------------------------------------------------------------- stage-1 gate (unchanged)
++struct Gate {
++  struct E { uint64_t pc = 0; uint8_t ctr = 0; uint8_t hist = 0; bool valid = false; };
++  E t[GATE_N];
++  std::unordered_map<uint64_t, uint8_t> cand;
++  uint64_t resolved = 0;
++  E* find(uint64_t pc) { for (auto& e : t) if (e.valid && e.pc == pc) return &e; return nullptr; }
++  bool active(uint64_t pc) { E* e = find(pc); return e && e->ctr >= GATE_ACTIVE; }
++  bool missed_recently(uint64_t pc) { E* e = find(pc); return e && e->hist != 0; }
++  void age() {
++    for (auto& e : t) if (e.valid) e.ctr >>= 1;
++    for (auto it = cand.begin(); it != cand.end();) { it->second >>= 1; if (!it->second) it = cand.erase(it); else ++it; }
++  }
++  void resolve(uint64_t pc, bool miss) {
++    if (++resolved % GATE_AGE == 0) age();
++    E* e = find(pc);
++    if (e) { e->hist = (uint8_t)((e->hist << 1) | (miss ? 1 : 0)); if (miss && e->ctr < 255) e->ctr++; return; }
++    if (!miss) return;
++    for (auto& x : t) if (!x.valid) { x = E{pc, 1, 1, true}; return; }
++    unsigned c = std::min<unsigned>(255, (unsigned)cand[pc] + 1);
++    E* v = &t[0];
++    for (auto& x : t) if (x.ctr < v->ctr) v = &x;
++    if (c > v->ctr) { if (v->ctr) cand[v->pc] = v->ctr; *v = E{pc, (uint8_t)c, 1, true}; cand.erase(pc); }
++    else cand[pc] = (uint8_t)c;
++    if (cand.size() > 4 * GATE_N) {
++      auto m = std::min_element(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.second < b.second; });
++      cand.erase(m);
++    }
++  }
++};
++
++// ---------------------------------------------------------------- value predictor (per static instruction)
++struct VPEntry {
++  uint64_t last = 0, prev = 0, stride = 0, s2 = 0, s2_cand = 0;
++  uint32_t seen = 0;
++  uint8_t conf[NPRED] = {0, 0, 0, 0};
++};
++struct VPPred { uint64_t v[NPRED]; uint8_t conf[NPRED]; uint8_t valid; uint8_t inflight; };
++
++struct ValuePredictor {
++  std::unordered_map<uint64_t, VPEntry> tab;
++  std::vector<uint64_t> fcm = std::vector<uint64_t>(1u << FCM_BITS, 0);
++  static uint32_t fidx(uint64_t pc, uint64_t a, uint64_t b) { return (uint32_t)(mix(pc ^ mix(a) * 3 ^ mix(b) * 7) & ((1u << FCM_BITS) - 1)); }
++  // prediction for the instance of pc being fetched now, from committed state only.
++  // `ahead` = older instances of the same instruction still in flight (fetched, not committed):
++  // stride predictors extrapolate over them and the context predictor chains through them.
++  bool predict(uint64_t pc, uint32_t ahead, VPPred& p) {
++    auto it = tab.find(pc);
++    if (it == tab.end() || it->second.seen == 0) { p.valid = 0; return false; }
++    const VPEntry& e = it->second;
++    const uint64_t steps = (uint64_t)ahead + 1;
++    p.v[0] = e.last;
++    p.v[1] = e.last + e.stride * steps;
++    p.v[2] = e.last + e.s2 * steps;
++    if (e.seen >= 2) {
++      uint64_t a = e.prev, b = e.last;
++      for (uint32_t i = 0; i < std::min<uint32_t>(ahead + 1, 8); i++) { uint64_t c = fcm[fidx(pc, a, b)]; a = b; b = c; }
++      p.v[3] = b;
++    } else {
++      p.v[3] = e.last;
++    }
++    p.inflight = (uint8_t)std::min<uint32_t>(ahead, 255);
++    for (int i = 0; i < NPRED; i++) p.conf[i] = e.conf[i];
++    p.valid = 1;
++    return true;
++  }
++  // train at commit with the true value; `made` is what was predicted at this instance's fetch
++  void train(uint64_t pc, uint64_t value, const VPPred* made) {
++    VPEntry& e = tab[pc];
++    if (made && made->valid)
++      for (int i = 0; i < NPRED; i++) e.conf[i] = (made->v[i] == value) ? (uint8_t)std::min(7, e.conf[i] + 1) : 0;
++    if (e.seen >= 2) fcm[fidx(pc, e.prev, e.last)] = value;
++    if (e.seen >= 1) {
++      uint64_t s = value - e.last;
++      if (s == e.s2_cand) e.s2 = s;           // 2-delta: adopt a stride only after seeing it twice in a row
++      e.s2_cand = s;
++      e.stride = s;
++    }
++    e.prev = e.last; e.last = value;
++    if (e.seen < 0xFFFFFFFFu) e.seen++;
++  }
++};
++
++// ---------------------------------------------------------------- committed register file with producer info
++struct Prod {
++  uint64_t value = 0, pc = 0, seq = 0, exec = 0;
++  uint8_t cls = CLS_NONE;
++  VPPred vp{};      // value predictions made for this instance at its fetch
++};
++struct RFEntry {
++  Prod p;
++  Prod src[2];
++  uint16_t src_reg[2] = {0xFFFF, 0xFFFF};
++};
++
++#pragma pack(push, 1)
++struct LeafRec {     // 64 bytes
++  uint16_t reg; uint8_t cls; uint8_t ready; uint32_t dist;
++  uint64_t value; uint64_t pc;
++  uint64_t pred[NPRED]; uint8_t conf[NPRED];
++  uint8_t has_pred; uint8_t inflight; uint8_t pad[2];
++};
++struct BrRec2 {      // 24 + 2*64 = 152 bytes
++  uint64_t seq; uint64_t pc;
++  uint8_t taken, pred, routed, active, conf, hitbank, scflip, flags_branch;
++  LeafRec leaf[2];
++};
++#pragma pack(pop)
++static_assert(sizeof(LeafRec) == 64, "LeafRec must be 64 bytes");
++static_assert(sizeof(BrRec2) == 152, "BrRec2 must be 152 bytes");
++
++struct PredInfo { uint64_t cycle; uint8_t pred, routed, active, conf, hitbank, scflip; };
++
++struct Probe {
++  Gate gate;
++  ValuePredictor vp;
++  std::vector<RFEntry> rf = std::vector<RFEntry>(256);
++  std::unordered_map<uint64_t, uint64_t> exec_cycle;
++  std::unordered_map<uint64_t, PredInfo> pred;
++  std::unordered_map<uint64_t, VPPred> vpred;   // uid -> value predictions made at fetch (until commit)
++  std::unordered_map<uint64_t, uint32_t> inflight; // pc -> instances fetched but not yet committed
++  FILE* log = nullptr; bool log_all = false; const char* summary = nullptr; uint64_t warmup = 0;
++  uint64_t committed = 0, n_cond = 0, n_miss = 0, n_routed = 0, n_routed_miss = 0, n_active = 0, n_active_miss = 0, n_logged = 0;
++  uint64_t vp_made = 0, vp_right[NPRED] = {0, 0, 0, 0};
++  // drift and accuracy diagnostics, only with CBP_PROBE_DIAG=<path>
++  FILE* diag = nullptr;
++  std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> fc;   // (pc, piece) -> (fetches, commits)
++  uint64_t d_fetch = 0, d_commit = 0, d_underflow = 0, iv_n = 0, iv_sum = 0, iv_max = 0;
++  static constexpr int NB = 7;                                         // in-flight buckets 0,1,2-3,4-7,8-15,16-63,64+
++  static int bucket(uint32_t a) { return a == 0 ? 0 : a == 1 ? 1 : a < 4 ? 2 : a < 8 ? 3 : a < 16 ? 4 : a < 64 ? 5 : 6; }
++  uint64_t b_made[NB] = {}, b_right[NB][NPRED] = {}, c_made[12] = {}, c_right[12][NPRED] = {};
++
++  void begin() {
++    if (const char* p = std::getenv("CBP_PROBE_LOG")) { log = std::fopen(p, "wb"); if (log) std::fwrite("CBPPRB02", 1, 8, log); }
++    log_all = std::getenv("CBP_PROBE_LOG_ALL") != nullptr;
++    summary = std::getenv("CBP_PROBE_SUMMARY");
++    if (const char* w = std::getenv("CBP_PROBE_WARMUP")) warmup = std::strtoull(w, nullptr, 10);
++    if (const char* d = std::getenv("CBP_PROBE_DIAG")) diag = std::fopen(d, "w");
++  }
++
++  void on_fetch(uint64_t seq, uint8_t piece, uint64_t pc) {
++    const uint64_t vk = vpkey(pc, piece);
++    uint32_t& k = inflight[vk];
++    if (diag) { fc[vk].first++; d_fetch++; iv_n++; iv_sum += k; iv_max = std::max<uint64_t>(iv_max, k); }
++    VPPred p{};
++    if (vp.predict(vk, k, p)) vpred[uid(seq, piece)] = p;
++    k++;
++  }
++
++  template <class TAGE>
++  void on_predict(uint64_t seq, uint8_t piece, uint64_t pc, uint64_t cycle, bool final_pred, const TAGE& t, bool medconf) {
++    const bool act = gate.active(pc);
++    const bool high = t.HighConf;
++    const bool routed = act && (!high || gate.missed_recently(pc));
++    uint8_t conf = high ? 0 : (medconf ? 1 : (t.LowConf ? 2 : 3));
++    pred[uid(seq, piece)] = PredInfo{cycle, (uint8_t)final_pred, (uint8_t)routed, (uint8_t)act, conf,
++                                     (uint8_t)t.HitBank, (uint8_t)(final_pred != t.pred_inter)};
++  }
++
++  void on_execute(uint64_t seq, uint8_t piece, uint64_t pc, bool pred_dir, const ExecuteInfo& ei, uint64_t cycle) {
++    exec_cycle[uid(seq, piece)] = cycle;
++    if (is_cond_br(ei.dec_info.insn_class)) gate.resolve(pc, pred_dir != ei.taken.value());
++  }
++
++  LeafRec make(uint16_t reg, const Prod& p, uint64_t br_seq, uint64_t br_cycle) {
++    LeafRec s{};
++    s.reg = reg; s.cls = p.cls; s.value = p.value; s.pc = p.pc;
++    s.ready = (p.cls != CLS_NONE && p.exec <= br_cycle) ? 1 : 0;
++    s.dist = (p.cls != CLS_NONE && br_seq > p.seq) ? (uint32_t)std::min<uint64_t>(br_seq - p.seq, 0xFFFFFFFFu) : 0xFFFFFFFFu;
++    s.has_pred = p.vp.valid; s.inflight = p.vp.inflight;
++    for (int i = 0; i < NPRED; i++) { s.pred[i] = p.vp.valid ? p.vp.v[i] : 0; s.conf[i] = p.vp.valid ? p.vp.conf[i] : 0; }
++    return s;
++  }
++
++  void on_commit(uint64_t seq, uint8_t piece, uint64_t pc, const ExecuteInfo& ei) {
++    const uint64_t u = uid(seq, piece);
++    uint64_t ex = 0;
++    if (auto it = exec_cycle.find(u); it != exec_cycle.end()) { ex = it->second; exec_cycle.erase(it); }
++    VPPred made{}; made.valid = 0;
++    if (auto it = vpred.find(u); it != vpred.end()) { made = it->second; vpred.erase(it); }
++    const uint64_t vk = vpkey(pc, piece);
++    if (diag) { fc[vk].second++; d_commit++; }
++    if (auto it = inflight.find(vk); it != inflight.end() && it->second > 0) it->second--;
++    else if (diag) d_underflow++;                // a commit with no matching fetch would show up here
++    const auto& srcs = ei.dec_info.src_reg_info;
++    const bool measuring = committed >= warmup;
++    if (is_cond_br(ei.dec_info.insn_class)) {
++      auto it = pred.find(u);
++      if (it != pred.end()) {
++        const PredInfo pi = it->second; pred.erase(it);
++        const bool taken = ei.taken.value(), miss = pi.pred != taken;
++        if (measuring) {
++          n_cond++; n_miss += miss;
++          if (pi.active) { n_active++; n_active_miss += miss; }
++          if (pi.routed) { n_routed++; n_routed_miss += miss; }
++        }
++        if (log && measuring && (pi.routed || log_all)) {
++          BrRec2 r{};
++          r.seq = seq; r.pc = pc; r.taken = taken; r.pred = pi.pred; r.routed = pi.routed; r.active = pi.active;
++          r.conf = pi.conf; r.hitbank = pi.hitbank; r.scflip = pi.scflip;
++          const bool fl = !srcs.empty() && srcs[0] == RFFLAGS_REG;
++          r.flags_branch = fl;
++          if (fl) {   // leaves = the two operands of the instruction that set the flags
++            const RFEntry& e = rf[RFFLAGS_REG];
++            for (int j = 0; j < 2; j++) r.leaf[j] = make(e.src_reg[j], e.src[j], seq, pi.cycle);
++          } else {    // leaves = the branch's own source registers
++            for (int j = 0; j < 2; j++)
++              r.leaf[j] = j < (int)srcs.size() ? make((uint16_t)srcs[j], rf[srcs[j] & 0xFF].p, seq, pi.cycle) : make(0xFFFF, Prod{}, seq, pi.cycle);
++          }
++          std::fwrite(&r, sizeof r, 1, log); n_logged++;
++        }
++      }
++    }
++    if (ei.dec_info.dst_reg_info.has_value()) {
++      const uint64_t value = ei.dst_reg_value.value_or(0);
++      const int dst = (int)(ei.dec_info.dst_reg_info.value() & 0xFF);
++      RFEntry ne;
++      for (int j = 0; j < 2 && j < (int)srcs.size(); j++) { ne.src[j] = rf[srcs[j] & 0xFF].p; ne.src_reg[j] = (uint16_t)srcs[j]; }
++      ne.p.value = value; ne.p.pc = pc; ne.p.seq = seq; ne.p.exec = ex; ne.p.cls = (uint8_t)ei.dec_info.insn_class; ne.p.vp = made;
++      rf[dst] = ne;
++      if (dst != RFFLAGS_REG) {                 // value-predict real data, not the flags register
++        if (measuring && made.valid) { vp_made++; for (int i = 0; i < NPRED; i++) vp_right[i] += (made.v[i] == value); }
++        if (diag && measuring && made.valid) {
++          const int b = bucket(made.inflight), c = std::min<int>((int)ei.dec_info.insn_class, 11);
++          b_made[b]++; c_made[c]++;
++          for (int i = 0; i < NPRED; i++) { b_right[b][i] += (made.v[i] == value); c_right[c][i] += (made.v[i] == value); }
++        }
++        vp.train(vk, value, made.valid ? &made : nullptr);
++      }
++    }
++    if (ei.dec_info.insn_class != InstClass::undefInstClass) {
++      committed += (piece == 0);
++      if (diag && piece == 0 && committed % 10000000 == 0) diag_interval();
++    }
++  }
++
++  void diag_interval() {
++    uint64_t tot = 0, mx = 0, nz = 0;
++    for (auto& kv : inflight) if (kv.second) { tot += kv.second; nz++; mx = std::max<uint64_t>(mx, kv.second); }
++    std::fprintf(diag, "interval committed=%llu  at_fetch: mean=%.3f max=%llu  snapshot: total=%llu keys=%llu max=%llu mean_nonzero=%.3f  underflow=%llu\n",
++                 (unsigned long long)committed, iv_n ? (double)iv_sum / iv_n : 0.0, (unsigned long long)iv_max,
++                 (unsigned long long)tot, (unsigned long long)nz, (unsigned long long)mx, nz ? (double)tot / nz : 0.0,
++                 (unsigned long long)d_underflow);
++    iv_n = iv_sum = iv_max = 0;
++  }
++
++  void diag_end() {
++    uint64_t mism = 0, more_commits = 0, sumd = 0, maxd = 0, tot = 0;
++    for (auto& kv : fc) if (kv.second.first != kv.second.second) {
++      const uint64_t a = kv.second.first, b = kv.second.second, d = a > b ? a - b : b - a;
++      mism++; more_commits += b > a; sumd += d; maxd = std::max(maxd, d);
++    }
++    for (auto& kv : inflight) tot += kv.second;
++    std::fprintf(diag, "end fetch=%llu commit=%llu keys=%zu keys_fetch_ne_commit=%llu keys_commit_gt_fetch=%llu sum_abs_diff=%llu max_abs_diff=%llu underflow=%llu inflight_total=%llu\n",
++                 (unsigned long long)d_fetch, (unsigned long long)d_commit, fc.size(), (unsigned long long)mism,
++                 (unsigned long long)more_commits, (unsigned long long)sumd, (unsigned long long)maxd,
++                 (unsigned long long)d_underflow, (unsigned long long)tot);
++    static const char* bn[NB] = {"0", "1", "2-3", "4-7", "8-15", "16-63", "64+"};
++    for (int b = 0; b < NB; b++)
++      std::fprintf(diag, "inflight %-5s made=%llu right: last=%llu stride=%llu 2delta=%llu context=%llu\n", bn[b], (unsigned long long)b_made[b],
++                   (unsigned long long)b_right[b][0], (unsigned long long)b_right[b][1], (unsigned long long)b_right[b][2], (unsigned long long)b_right[b][3]);
++    for (int c = 0; c < 12; c++) if (c_made[c])
++      std::fprintf(diag, "class %-14s made=%llu right: last=%llu stride=%llu 2delta=%llu context=%llu\n", cInfo[c], (unsigned long long)c_made[c],
++                   (unsigned long long)c_right[c][0], (unsigned long long)c_right[c][1], (unsigned long long)c_right[c][2], (unsigned long long)c_right[c][3]);
++    std::fclose(diag);
++  }
++
++  void end() {
++    if (log) std::fclose(log);
++    if (diag) diag_end();
++    FILE* f = summary ? std::fopen(summary, "w") : stderr;
++    std::fprintf(f, "{\"version\": 2, \"cond\": %llu, \"miss\": %llu, \"active\": %llu, \"active_miss\": %llu, \"routed\": %llu, "
++                    "\"routed_miss\": %llu, \"logged\": %llu, \"vp_made\": %llu, \"vp_right\": [%llu, %llu, %llu, %llu]}\n",
++                 (unsigned long long)n_cond, (unsigned long long)n_miss, (unsigned long long)n_active, (unsigned long long)n_active_miss,
++                 (unsigned long long)n_routed, (unsigned long long)n_routed_miss, (unsigned long long)n_logged, (unsigned long long)vp_made,
++                 (unsigned long long)vp_right[0], (unsigned long long)vp_right[1], (unsigned long long)vp_right[2], (unsigned long long)vp_right[3]);
++    if (summary) std::fclose(f);
++  }
++};
++
++}  // namespace probe
++static probe::Probe cbp_probe;
+diff --git a/run_stage2.sh b/run_stage2.sh
+new file mode 100755
+index 0000000..f7d8890
+--- /dev/null
++++ b/run_stage2.sh
+@@ -0,0 +1,26 @@
++#!/bin/bash
++# Runs the stage-2 simulator (make clean && make STAGE2=1) on every *_trace.gz under a trace folder.
++# Usage (inside the cbp2025-stage2 folder):  PAR=3 caffeinate -i ./run_stage2.sh ~/cbp2025/traces
++# Output: results_stage2/<category>__<trace>.{json,txt}   (resumable: a trace with a .json is skipped)
++# Extra env passed through: S2_NO_OVERRIDE=1 disables overrides.
++TRACES=${1:?usage: ./run_stage2.sh /path/to/traces}
++PAR=${PAR:-3}
++WARMUP=${WARMUP:-5000000}
++OUT=${OUT:-results_stage2}
++mkdir -p "$OUT"
++run_one() {
++  t="$1"
++  cat=$(basename "$(dirname "$t")"); name=$(basename "$t" .gz)
++  base="$OUT/${cat}__${name}"
++  [ -f "$base.json" ] && { echo "skip  $cat/$name"; return; }
++  echo "start $cat/$name  $(date +%H:%M:%S)"
++  if S2_SUMMARY="$base.json.tmp" S2_WARMUP=$WARMUP ./cbp "$t" > "$base.txt" 2>&1 && [ -s "$base.json.tmp" ]; then
++    mv "$base.json.tmp" "$base.json" && echo "done  $cat/$name  $(date +%H:%M:%S)"
++  else
++    echo "FAIL  $cat/$name (see $base.txt)"
++  fi
++}
++export -f run_one
++export OUT WARMUP
++find "$TRACES" -name '*_trace.gz' | sort | xargs -P "$PAR" -I{} bash -c 'run_one "$@"' _ {}
++echo "all stage-2 runs finished. next: python3 stage2_summary.py"
+diff --git a/stage2.h b/stage2.h
+new file mode 100644
+index 0000000..6741cd9
+--- /dev/null
++++ b/stage2.h
+@@ -0,0 +1,318 @@
++// stage2.h: online stage-2 predictor on top of TAGE-SC-L. Compiled only with -DSTAGE2 (make STAGE2=1).
++//
++// 1. Gate (probe_gate.h, unchanged): 32 hard branches, trained on TAGE's own mispredictions.
++//    Routed = active and (TAGE not high-confidence or missed in its last 8 executions).
++// 2. Leaf values: at commit we learn, per gated branch, which static instructions produce its
++//    "leaves" (the compare operands of the flag setter, or the branch's own source registers).
++//    Only those producers are tracked by the value predictor. At prediction time a leaf is
++//      exact      if its youngest fetched instance has executed, or every instance has committed
++//      predicted  otherwise: last committed value + 2-delta stride * instances still in flight
++//    Producers are keyed by (pc, piece), so the pieces of one instruction do not collide.
++// 3. Direction table indexed by (branch, TAGE prediction, predicted relation of the leaves).
++//    Relation for two leaves: signed order x unsigned order x (a & b == 0), 18 codes.
++//    For one leaf: a 5-bit hash of its value (0 has its own code).
++// 4. Confidence table (128 states: TAGE confidence, direction strength, leaf confidence,
++//    missed recently). Trained only when stage 2 and TAGE disagree: +1 when stage 2 was right,
++//    -1 when TAGE was right. Override TAGE only when the counter is >= S2_THRESH, i.e. where
++//    stage 2 has been winning the disagreements (P(TAGE wrong | state) > 0.5).
++//
++// Timing: the simulator delivers every execute/commit event with cycle <= fetch cycle before it
++// fetches and predicts, so all state read at prediction time is legitimately available then.
++// TAGE-SC-L is not affected by the override: it is updated with its own prediction.
++// Not counted in the budget (per CBP2025 rules on checkpoints): the per in-flight branch record.
++#pragma once
++#include <cstdint>
++#include <cstdio>
++#include <algorithm>
++#include <unordered_map>
++#include <vector>
++#include "lib/sim_common_structs.h"
++#include "probe_gate.h"
++
++#ifndef S2_THRESH
++#define S2_THRESH 4
++#endif
++
++namespace s2 {
++
++constexpr int NREG = 66, RFFLAGS_REG = 64, RFZERO_REG = 65;
++constexpr int VP_LOG = 9, VP_TAG_BITS = 16;            // 512-entry leaf value predictor
++constexpr int KEY_BITS = VP_LOG + VP_TAG_BITS;          // a producer is named by VP index + tag
++constexpr int BI_LOG = 6, BI_TAG_BITS = 16;             // 64-entry branch -> leaves table
++constexpr int DIR_LOG = 12, DIR_TAG_BITS = 10, DIR_CTR_BITS = 3;   // 4096-entry direction table
++constexpr int CONF_LOG = 7, CONF_CTR_BITS = 7;          // 128-state confidence table
++constexpr int DIR_MAX = (1 << (DIR_CTR_BITS - 1)) - 1, DIR_MIN = -(1 << (DIR_CTR_BITS - 1));
++constexpr int CONF_MAX = (1 << (CONF_CTR_BITS - 1)) - 1, CONF_MIN = -(1 << (CONF_CTR_BITS - 1));
++
++// ---------------------------------------------------------------- storage (bits)
++constexpr uint64_t SRC_BITS = 1 + 1 + KEY_BITS;                               // valid, zero-reg, key
++constexpr int INFLIGHT_BITS = 10, GEN_BITS = 8, WINDOW = 1024;   // the simulator's window is 1024 uops
++constexpr uint64_t VPE_BITS = 1 + VP_TAG_BITS + 64 + 32 + 32 + 3 + INFLIGHT_BITS + 16 + 1 + 64 + 1 + GEN_BITS;
++//                            valid tag last stride lastdelta conf inflight fetch_id ready exec_val seen generation
++constexpr uint64_t MARK_BITS = (uint64_t)WINDOW * (1 + GEN_BITS);           // per in-flight uop: counted? + generation
++constexpr uint64_t BIE_BITS = 1 + BI_TAG_BITS + 1 + 2 + 2 * SRC_BITS;       // valid tag flags n leaves
++constexpr uint64_t GATE_BITS = probe::GATE_N * (64 + 8 + 8 + 1)              // full-PC tag, ctr, hist, valid
++                             + 4 * probe::GATE_N * (64 + 8)                   // candidate filter
++                             + 16;                                            // aging counter (mod 65536)
++constexpr uint64_t VP_BITS = (1ull << VP_LOG) * VPE_BITS;
++constexpr uint64_t BI_BITS = (1ull << BI_LOG) * BIE_BITS;
++constexpr uint64_t CRF_BITS = NREG * SRC_BITS + 2 * SRC_BITS + 2;            // committed producers + flag setter's sources
++constexpr uint64_t DIR_BITS = (1ull << DIR_LOG) * (1 + DIR_TAG_BITS + DIR_CTR_BITS);
++constexpr uint64_t CONF_BITS = (1ull << CONF_LOG) * CONF_CTR_BITS;
++constexpr uint64_t TOTAL_BITS = GATE_BITS + VP_BITS + MARK_BITS + BI_BITS + CRF_BITS + DIR_BITS + CONF_BITS;
++static_assert(TOTAL_BITS <= 128ull * 1024 * 8, "stage 2 exceeds the 128 KB budget for added components");
++
++static inline uint32_t pkey(uint64_t pc, uint8_t piece) {
++  return (uint32_t)(probe::mix(pc ^ ((uint64_t)piece << 59)) & ((1u << KEY_BITS) - 1));
++}
++static inline uint32_t vidx(uint32_t k) { return k & ((1u << VP_LOG) - 1); }
++static inline uint16_t vtag(uint32_t k) { return (uint16_t)(k >> VP_LOG); }
++
++struct Src { bool valid = false, zero = false; uint32_t key = 0; };
++struct VPE {
++  bool valid = false, seen = false, ready = false;
++  uint16_t tag = 0, fetch_id = 0;
++  uint64_t last = 0, exec_val = 0;
++  int32_t stride = 0, lastdelta = 0;
++  uint8_t conf = 0, gen = 0;
++  uint16_t inflight = 0;     // counted fetches of this entry's producer not yet committed
++};
++struct BIE { bool valid = false, flags = false; uint16_t tag = 0; uint8_t n = 0; Src leaf[2]; };
++struct DirE { bool valid = false; uint16_t tag = 0; int8_t ctr = 0; };
++struct Info {
++  bool tage = false, active = false, routed = false, has_ctx = false, dir_hit = false, dpred = false, over = false;
++  uint32_t didx = 0; uint16_t dtag = 0; uint8_t cidx = 0;
++};
++
++struct Stage2 {
++  probe::Gate gate;
++  std::vector<VPE> vp = std::vector<VPE>(1u << VP_LOG);
++  std::vector<BIE> bi = std::vector<BIE>(1u << BI_LOG);
++  std::vector<DirE> dir = std::vector<DirE>(1u << DIR_LOG);
++  std::vector<int8_t> conf = std::vector<int8_t>(1u << CONF_LOG, 0);
++  Src crf[NREG];
++  Src flag_src[2]; uint8_t flag_n = 0;
++  std::unordered_map<uint64_t, Info> inflight_br;     // checkpoint per in-flight conditional branch
++  // In-flight marks: a commit decrements a counter only if its fetch incremented that same entry
++  // allocation. Without this, copies fetched before an entry was allocated (or while it was
++  // saturated) would decrement it at commit and the counter would undercount for good.
++  std::unordered_map<uint64_t, uint8_t> counted;      // uid -> generation of the entry it was counted in
++  uint8_t gen_ctr = 0;
++  uint64_t n_cond = 0, n_routed = 0, n_ctx = 0, n_hit = 0, n_disagree = 0, n_over = 0, n_over_right = 0,
++           n_tage_miss = 0, n_final_miss = 0;
++  // run-time switches (environment):
++  //   S2_NO_OVERRIDE=1   never override TAGE (everything else runs and learns as usual)
++  //   S2_WARMUP=<n>      count statistics only after n committed instructions (same rule as the probe)
++  //   S2_SUMMARY=<path>  also write the statistics as JSON
++  bool no_override = false; uint64_t warmup = 0, committed = 0, measured_instr = 0; const char* summary = nullptr;
++
++  void setup() {
++    no_override = std::getenv("S2_NO_OVERRIDE") != nullptr;
++    if (const char* w = std::getenv("S2_WARMUP")) warmup = std::strtoull(w, nullptr, 10);
++    summary = std::getenv("S2_SUMMARY");
++    std::printf("STAGE2 storage (bits): gate %llu, leaf VP %llu, in-flight marks %llu, branch leaves %llu, committed dataflow %llu, "
++                "direction %llu, confidence %llu, total %llu = %.2f KB (budget for added components: 128 KB)\n",
++                (unsigned long long)GATE_BITS, (unsigned long long)VP_BITS, (unsigned long long)MARK_BITS, (unsigned long long)BI_BITS,
++                (unsigned long long)CRF_BITS, (unsigned long long)DIR_BITS, (unsigned long long)CONF_BITS,
++                (unsigned long long)TOTAL_BITS, TOTAL_BITS / 8192.0);
++  }
++
++  VPE* vp_find(uint32_t k) { VPE& e = vp[vidx(k)]; return (e.valid && e.tag == vtag(k)) ? &e : nullptr; }
++  static uint64_t bhash(uint64_t pc) { return probe::mix(pc ^ 0x5bd1e995ull); }
++  BIE* bi_find(uint64_t pc) {
++    const uint64_t h = bhash(pc); BIE& b = bi[h & ((1u << BI_LOG) - 1)];
++    return (b.valid && b.tag == (uint16_t)(h >> BI_LOG)) ? &b : nullptr;
++  }
++
++  // value of one leaf at prediction time. -1 = unknown, 0..2 = predicted (low/mid/high confidence), 3 = exact
++  int leaf_value(const Src& s, uint64_t& v) {
++    if (!s.valid) return -1;
++    if (s.zero) { v = 0; return 3; }
++    const VPE* e = vp_find(s.key);
++    if (!e || !e->seen) return -1;
++    if (e->ready) { v = e->exec_val; return 3; }
++    if (e->inflight == 0) { v = e->last; return 3; }
++    v = e->last + (uint64_t)((int64_t)e->stride * (int64_t)e->inflight);
++    return e->conf >= 6 ? 2 : (e->conf >= 2 ? 1 : 0);
++  }
++
++  // predicted relation of the leaves (6 bits) and the weakest leaf confidence (2 bits)
++  bool context(uint64_t pc, uint8_t& ctx, uint8_t& lvl) {
++    const BIE* b = bi_find(pc);
++    if (!b || b->n == 0) return false;
++    uint64_t v[2] = {0, 0}; int l[2] = {3, 3};
++    for (int j = 0; j < b->n; j++) if ((l[j] = leaf_value(b->leaf[j], v[j])) < 0) return false;
++    lvl = (uint8_t)std::min(l[0], l[1]);
++    if (b->n == 2) {
++      const int sg = (int64_t)v[0] < (int64_t)v[1] ? 0 : (v[0] == v[1] ? 1 : 2);
++      const int un = v[0] < v[1] ? 0 : (v[0] == v[1] ? 1 : 2);
++      ctx = (uint8_t)((sg * 3 + un) * 2 + ((v[0] & v[1]) == 0));
++    } else {
++      ctx = (uint8_t)(32 | (v[0] == 0 ? 0 : 1 + probe::mix(v[0]) % 31));
++    }
++    return true;
++  }
++
++  template <class TAGE>
++  bool predict(uint64_t seq, uint8_t piece, uint64_t pc, bool tage_pred, const TAGE& t, bool medconf) {
++    Info in; in.tage = tage_pred;
++    in.active = gate.active(pc);
++    const bool mr = gate.missed_recently(pc);
++    in.routed = in.active && (!t.HighConf || mr);
++    bool final_pred = tage_pred;
++    uint8_t ctx = 0, lvl = 0;
++    if (in.active && context(pc, ctx, lvl)) {          // stage 2 learns on every active branch, acts only on routed ones
++      in.has_ctx = true;
++      const uint64_t h = probe::mix(pc ^ ((uint64_t)ctx << 52) ^ ((uint64_t)tage_pred << 60));
++      in.didx = (uint32_t)(h & ((1u << DIR_LOG) - 1));
++      in.dtag = (uint16_t)((h >> DIR_LOG) & ((1u << DIR_TAG_BITS) - 1));
++      const DirE& d = dir[in.didx];
++      if (d.valid && d.tag == in.dtag) {
++        in.dir_hit = true;
++        in.dpred = d.ctr >= 0;
++        const int strength = d.ctr >= 0 ? d.ctr : -d.ctr - 1;                              // 0..3
++        const int tconf = t.HighConf ? 0 : (medconf ? 1 : (t.LowConf ? 2 : 3));
++        in.cidx = (uint8_t)(tconf | (strength << 2) | (lvl << 4) | ((mr ? 1 : 0) << 6));
++        if (!no_override && in.routed && in.dpred != tage_pred && conf[in.cidx] >= S2_THRESH) { final_pred = in.dpred; in.over = true; }
++      }
++    }
++    in.over = in.over && in.routed;
++    inflight_br[probe::uid(seq, piece)] = in;
++    return final_pred;
++  }
++
++  // TAGE's own prediction for this branch (so TAGE's history update is exactly the baseline's)
++  bool tage_pred(uint64_t seq, uint8_t piece, bool fallback) const {
++    auto it = inflight_br.find(probe::uid(seq, piece));
++    return it == inflight_br.end() ? fallback : it->second.tage;
++  }
++
++  void on_fetch(uint64_t seq, uint8_t piece, uint64_t pc) {
++    if (VPE* e = vp_find(pkey(pc, piece))) {
++      if (e->inflight < (1u << INFLIGHT_BITS) - 1) { e->inflight++; counted[probe::uid(seq, piece)] = e->gen; }
++      e->fetch_id = (uint16_t)seq; e->ready = false;
++    }
++  }
++
++  void on_execute(uint64_t seq, uint8_t piece, uint64_t pc, const ExecuteInfo& ei) {
++    if (ei.dst_reg_value.has_value())
++      if (VPE* e = vp_find(pkey(pc, piece)))
++        if (e->fetch_id == (uint16_t)seq) { e->exec_val = ei.dst_reg_value.value(); e->ready = true; }
++    if (!is_cond_br(ei.dec_info.insn_class)) return;
++    auto it = inflight_br.find(probe::uid(seq, piece));
++    if (it == inflight_br.end()) return;
++    const Info in = it->second;                         // erased at commit, where the statistics are counted
++    const bool taken = ei.taken.value();
++    gate.resolve(pc, in.tage != taken);                 // the gate tracks TAGE's mistakes, not ours
++    if (!in.has_ctx) return;
++    if (in.dir_hit && in.dpred != in.tage) {            // confidence learns only from disagreements
++      int8_t& c = conf[in.cidx];
++      c = (int8_t)std::clamp<int>(c + (in.dpred == taken ? 1 : -1), CONF_MIN, CONF_MAX);
++    }
++    DirE& d = dir[in.didx];
++    if (d.valid && d.tag == in.dtag) {
++      d.ctr = (int8_t)std::clamp<int>(d.ctr + (taken ? 1 : -1), DIR_MIN, DIR_MAX);
++    } else if (!d.valid || d.ctr == 0 || d.ctr == -1) {  // replace only weak entries
++      d.valid = true; d.tag = in.dtag; d.ctr = taken ? 0 : -1;
++    } else {
++      d.ctr += d.ctr > 0 ? -1 : 1;                       // otherwise weaken the occupant
++    }
++  }
++
++  void learn_leaves(uint64_t pc, const std::vector<uint64_t>& srcs) {
++    const uint64_t h = bhash(pc);
++    BIE& b = bi[h & ((1u << BI_LOG) - 1)];
++    b.valid = true; b.tag = (uint16_t)(h >> BI_LOG); b.n = 0;
++    b.flags = !srcs.empty() && srcs[0] == RFFLAGS_REG;
++    if (b.flags) {
++      for (int j = 0; j < flag_n; j++) b.leaf[b.n++] = flag_src[j];
++    } else {
++      for (int j = 0; j < 2 && j < (int)srcs.size(); j++) {
++        const uint64_t r = srcs[j];
++        Src s; if (r == RFZERO_REG) { s.valid = true; s.zero = true; } else if (r < NREG) s = crf[r];
++        b.leaf[b.n++] = s;
++      }
++    }
++    for (int j = 0; j < b.n; j++) {
++      const Src& s = b.leaf[j];
++      if (!s.valid || s.zero || vp_find(s.key)) continue;
++      VPE& e = vp[vidx(s.key)];
++      e = VPE{}; e.valid = true; e.tag = vtag(s.key); e.gen = ++gen_ctr;
++    }
++  }
++
++  void count(const Info& in, bool taken) {
++    const bool final_pred = in.over ? in.dpred : in.tage;
++    n_cond++; n_tage_miss += in.tage != taken; n_final_miss += final_pred != taken;
++    n_routed += in.routed; n_ctx += in.routed && in.has_ctx; n_hit += in.routed && in.dir_hit;
++    n_disagree += in.routed && in.dir_hit && in.dpred != in.tage;
++    n_over += in.over; n_over_right += in.over && in.dpred == taken;
++  }
++
++  void on_commit(uint64_t seq, uint8_t piece, uint64_t pc, const ExecuteInfo& ei) {
++    const auto& srcs = ei.dec_info.src_reg_info;
++    const bool measuring = committed >= warmup;
++    if (ei.dec_info.insn_class != InstClass::undefInstClass && piece == 0) { committed++; measured_instr += measuring; }
++    if (is_cond_br(ei.dec_info.insn_class))
++      if (auto it = inflight_br.find(probe::uid(seq, piece)); it != inflight_br.end()) {
++        if (measuring) count(it->second, ei.taken.value());
++        inflight_br.erase(it);
++      }
++    if (is_cond_br(ei.dec_info.insn_class) && gate.active(pc)) learn_leaves(pc, srcs);
++    const uint32_t k = pkey(pc, piece);
++    VPE* e = vp_find(k);
++    if (auto it = counted.find(probe::uid(seq, piece)); it != counted.end()) {
++      if (e && e->gen == it->second && e->inflight) e->inflight--;
++      counted.erase(it);
++    }
++    if (!ei.dec_info.dst_reg_info.has_value()) return;
++    const uint64_t dst = ei.dec_info.dst_reg_info.value();
++    if (e) {                                             // 2-delta stride training on committed values
++      const uint64_t value = ei.dst_reg_value.value_or(0);
++      if (e->seen) {
++        e->conf = (value == e->last + (uint64_t)(int64_t)e->stride) ? (uint8_t)std::min(7, e->conf + 1) : 0;
++        const int64_t dlt = (int64_t)(value - e->last);
++        const int32_t d32 = (dlt >= INT32_MIN && dlt <= INT32_MAX) ? (int32_t)dlt : 0;
++        if (d32 == e->lastdelta) e->stride = d32;
++        e->lastdelta = d32;
++      }
++      e->last = value; e->seen = true;
++    }
++    if (dst == RFFLAGS_REG) {                            // remember who fed the flag setter
++      flag_n = (uint8_t)std::min<size_t>(2, srcs.size());
++      for (int j = 0; j < flag_n; j++) {
++        const uint64_t r = srcs[j];
++        Src s; if (r == RFZERO_REG) { s.valid = true; s.zero = true; } else if (r < NREG) s = crf[r];
++        flag_src[j] = s;
++      }
++    }
++    if (dst < NREG && dst != RFZERO_REG) { crf[dst].valid = true; crf[dst].zero = false; crf[dst].key = k; }
++  }
++
++  void end() {
++    std::printf("STAGE2 cond %llu, TAGE miss %llu, final miss %llu, net %lld (%.2f%% of TAGE misses), routed %llu, "
++                "with context %llu, dir hit %llu, disagreements %llu, overrides %llu (right %llu, wrong %llu), threshold %d\n",
++                (unsigned long long)n_cond, (unsigned long long)n_tage_miss, (unsigned long long)n_final_miss,
++                (long long)n_tage_miss - (long long)n_final_miss,
++                n_tage_miss ? 100.0 * ((double)n_tage_miss - (double)n_final_miss) / (double)n_tage_miss : 0.0,
++                (unsigned long long)n_routed, (unsigned long long)n_ctx, (unsigned long long)n_hit,
++                (unsigned long long)n_disagree, (unsigned long long)n_over, (unsigned long long)n_over_right,
++                (unsigned long long)(n_over - n_over_right), S2_THRESH);
++    std::printf("STAGE2 warmup %llu, measured instructions %llu, overrides %s\n", (unsigned long long)warmup,
++                (unsigned long long)measured_instr, no_override ? "DISABLED" : "on");
++    if (FILE* f = summary ? std::fopen(summary, "w") : nullptr) {
++      std::fprintf(f, "{\"cond\": %llu, \"tage_miss\": %llu, \"final_miss\": %llu, \"instr\": %llu, \"warmup\": %llu, "
++                      "\"routed\": %llu, \"ctx\": %llu, \"dir_hit\": %llu, \"disagree\": %llu, \"over\": %llu, "
++                      "\"over_right\": %llu, \"no_override\": %d, \"threshold\": %d, \"storage_bits\": %llu}\n",
++                   (unsigned long long)n_cond, (unsigned long long)n_tage_miss, (unsigned long long)n_final_miss,
++                   (unsigned long long)measured_instr, (unsigned long long)warmup, (unsigned long long)n_routed,
++                   (unsigned long long)n_ctx, (unsigned long long)n_hit, (unsigned long long)n_disagree,
++                   (unsigned long long)n_over, (unsigned long long)n_over_right, no_override ? 1 : 0, S2_THRESH,
++                   (unsigned long long)TOTAL_BITS);
++      std::fclose(f);
++    }
++  }
++};
++
++}  // namespace s2
++static s2::Stage2 stage2;
+diff --git a/stage2_summary.py b/stage2_summary.py
+new file mode 100644
+index 0000000..b2feada
+--- /dev/null
++++ b/stage2_summary.py
+@@ -0,0 +1,57 @@
++#!/usr/bin/env python3
++"""stage2_summary.py: stage-2 MPKI vs TAGE-SC-L, per category and overall.
++
++  python3 stage2_summary.py [stage2_dir] [baseline_dir]
++  defaults: results_stage2 and ~/cbp2025/results_cbp2 (probe v2 runs, same 5M warmup)
++
++Baseline TAGE-SC-L misses come from the probe runs ("miss", counted at commit after the warmup,
++predictions identical to TAGE-SC-L). Stage-2 misses and the instruction count come from the
++stage-2 runs, counted with the same rule. MPKI per category is the mean of per-trace MPKI
++(as in the CBP reports). Output: <stage2_dir>/stage2_summary.txt
++"""
++import glob, json, os, sys
++
++S2 = sys.argv[1] if len(sys.argv) > 1 else 'results_stage2'
++BASE = sys.argv[2] if len(sys.argv) > 2 else os.path.expanduser('~/cbp2025/results_cbp2')
++
++rows = []
++for f in sorted(glob.glob(os.path.join(S2, '*.json'))):
++    name = os.path.basename(f)[:-5]
++    s = json.load(open(f))
++    bf = os.path.join(BASE, name + '.json')
++    b = json.load(open(bf)) if os.path.exists(bf) else None
++    rows.append(dict(name=name, cat=name.split('__')[0], s=s, base_miss=b['miss'] if b else None))
++
++lines = []
++def P(x=''): lines.append(x); print(x)
++if not rows: sys.exit(f'no stage-2 results in {S2}/')
++missing = [r['name'] for r in rows if r['base_miss'] is None]
++P(f"{len(rows)} traces in {S2}/, baseline from {BASE}/" + (f" (no baseline for {len(missing)}: {missing})" if missing else ''))
++s0 = rows[0]['s']
++P(f"storage {s0['storage_bits']} bits = {s0['storage_bits'] / 8192:.2f} KB, override threshold {s0['threshold']}, warmup {s0['warmup']}")
++
++def block(rs, label):
++    rs = [r for r in rs if r['base_miss'] is not None and r['s']['instr'] > 0]
++    if not rs: return
++    mk = lambda m, n: 1000.0 * m / n
++    b_mpki = sum(mk(r['base_miss'], r['s']['instr']) for r in rs) / len(rs)
++    f_mpki = sum(mk(r['s']['final_miss'], r['s']['instr']) for r in rs) / len(rs)
++    bm = sum(r['base_miss'] for r in rs); fm = sum(r['s']['final_miss'] for r in rs); tm = sum(r['s']['tage_miss'] for r in rs)
++    ov = sum(r['s']['over'] for r in rs); orr = sum(r['s']['over_right'] for r in rs)
++    better = sum(r['s']['final_miss'] < r['base_miss'] for r in rs); worse = sum(r['s']['final_miss'] > r['base_miss'] for r in rs)
++    P(f"{label:<10}{len(rs):>4}{b_mpki:>11.4f}{f_mpki:>11.4f}{f_mpki - b_mpki:>+10.4f}{100 * (f_mpki - b_mpki) / b_mpki:>+9.2f}%"
++      f"{100 * (bm - fm) / bm:>+11.2f}%{ov:>11}{(100 * orr / ov if ov else 0):>9.1f}%{orr - (ov - orr):>+9}"
++      f"{100 * (tm - bm) / bm:>+10.3f}%{better:>5}/{worse}")
++
++P(f"\n{'category':<10}{'n':>4}{'TAGE MPKI':>11}{'S2 MPKI':>11}{'change':>10}{'rel':>10}{'misses cut':>12}"
++  f"{'overrides':>11}{'precision':>10}{'net':>9}{'TAGE drift':>11}{'  better/worse'}")
++for c in sorted({r['cat'] for r in rows}):
++    block([r for r in rows if r['cat'] == c], c)
++block(rows, 'ALL')
++P("\nTAGE MPKI = baseline TAGE-SC-L (probe run). S2 MPKI = with stage-2 overrides. Both are means of per-trace MPKI.")
++P("misses cut = (baseline misses - stage-2 misses) / baseline misses, summed over traces.")
++P("precision = overrides that were right / all overrides. net = right - wrong overrides.")
++P("TAGE drift = TAGE's own misses in the stage-2 run vs the baseline run. TAGE's logic is unchanged, but overrides")
++P("change pipeline timing, which changes when TAGE's delayed updates land, so a small drift is expected.")
++open(os.path.join(S2, 'stage2_summary.txt'), 'w').write('\n'.join(lines) + '\n')
++print(f"\nwritten: {S2}/stage2_summary.txt")

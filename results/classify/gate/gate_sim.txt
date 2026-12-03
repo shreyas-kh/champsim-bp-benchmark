@@ -1,0 +1,70 @@
+====================================================================================================
+STAGE-1 GATE, SIMULATED OVER TIME (misprediction-weighted over traces)
+====================================================================================================
+26 traces. Active threshold T=2, 8-bit counters, candidate filter 4N, first 5% of each trace is gate warm-up.
+
+variant      N  ageing D  coverage   routed  TAGE miss  churn/M  readmit/M  adm. misses
+counter      8    65,536     58.5%   22.08%      21.5%    128.3      123.9            4
+counter      8   262,144     57.6%   22.38%      21.3%     75.6       71.7           12
+counter      8 1,048,576     56.7%   22.88%      21.0%     24.4       21.1           17
+counter     16    65,536     71.6%   33.40%      17.7%     95.6       88.8            1
+counter     16   262,144     70.4%   34.03%      17.5%    113.3      107.8            1
+counter     16 1,048,576     69.9%   34.28%      17.4%     41.4       36.1            3
+counter     32    65,536     82.6%   41.12%      16.6%    133.3      120.5            1
+counter     32   262,144     81.5%   43.00%      16.0%    128.5      120.7            1
+counter     32 1,048,576     80.8%   43.46%      16.0%     59.6       52.5            1
+counter     64    65,536     91.9%   48.32%      15.4%    184.6      162.3            1
+counter     64   262,144     91.0%   50.42%      14.8%     61.5       49.1            1
+counter     64 1,048,576     89.8%   51.63%      14.6%     56.0       47.3            1
+
+signature    8    65,536     58.7%   21.76%      21.9%    232.5      227.5            3
+signature    8   262,144     57.0%   21.37%      22.0%     89.3       84.9            8
+signature    8 1,048,576     56.5%   21.93%      21.6%     27.8       24.2           13
+signature   16    65,536     71.5%   33.09%      17.9%    227.3      219.5            1
+signature   16   262,144     70.2%   33.43%      17.7%    139.2      132.6            2
+signature   16 1,048,576     69.5%   33.97%      17.5%     47.0       41.0            2
+signature   32    65,536     82.7%   40.95%      16.6%    159.7      145.9            1
+signature   32   262,144     81.5%   42.84%      16.1%    178.6      169.8            1
+signature   32 1,048,576     80.6%   42.79%      16.1%     72.5       64.6            1
+signature   64    65,536     91.9%   48.46%      15.4%    216.0      193.1            1
+signature   64   262,144     91.1%   50.68%      14.8%    117.7      104.5            1
+signature   64 1,048,576     89.7%   51.77%      14.6%     69.5       59.8            1
+
+oracles (hindsight upper bounds):
+  N= 8   best fixed set  58.5%   best set per tenth  59.6%
+  N=16   best fixed set  70.9%   best set per tenth  71.8%
+  N=32   best fixed set  81.3%   best set per tenth  82.4%
+  N=64   best fixed set  90.3%   best set per tenth  91.8%
+
+coverage = mispredictions that hit an ACTIVE gated branch; routed = executions sent to stage 2;
+TAGE miss = TAGE-SC-L's miss rate on those routed executions; adm. misses = median misses a hard branch suffers before admission
+
+per trace, N=32, ageing D=65,536: counter vs signature, and the per-tenth oracle
+trace                           misp  counter  signat.  oracle  routed  hard  never
+600.perlbench_s-1273B         26,459    97.5%    97.8%   99.2%  12.06%    11      0
+600.perlbench_s-210B          33,397    98.4%    98.6%   99.7%  17.72%     8      0
+600.perlbench_s-570B          30,252    97.3%    97.6%   99.2%  18.91%    12      0
+602.gcc_s-1850B                1,534    89.8%    90.9%  100.0%   1.10%     2      0
+602.gcc_s-2375B              172,998    55.4%    55.4%   44.9%  25.83%  1220    481
+602.gcc_s-734B                 5,011    92.5%    94.3%   99.1%   1.32%     9      0
+605.mcf_s-1554B               37,022    99.7%    99.7%  100.0%  83.51%     3      0
+605.mcf_s-472B                45,286    99.8%    99.8%  100.0%  58.67%     3      0
+605.mcf_s-994B               649,695   100.0%   100.0%  100.0%  47.08%     6      0
+620.omnetpp_s-141B           155,216    97.5%    97.6%   97.7%  29.91%    10      0
+620.omnetpp_s-874B           149,212    98.3%    98.5%   98.7%  28.87%     9      0
+623.xalancbmk_s-10B           17,003    76.7%    79.4%   86.8%  21.65%    43      0
+623.xalancbmk_s-202B             777    80.1%    83.5%  100.0%  10.71%     2      0
+623.xalancbmk_s-592B          21,498    86.8%    87.8%   90.7%  35.67%    40      0
+625.x264_s-12B                 6,172    98.8%    99.2%  100.0%   8.16%     7      0
+625.x264_s-20B                 4,150    82.8%    84.8%   92.4%   2.81%    35      0
+625.x264_s-39B                46,939    72.8%    72.7%   73.8%  14.29%    92     20
+631.deepsjeng_s-928B         183,369    45.5%    45.4%   45.5%  19.32%   187     74
+641.leela_s-1083B            482,313    68.2%    68.2%   68.3%  29.86%    69     11
+641.leela_s-149B             422,683    65.1%    65.1%   65.1%  27.77%    78     19
+641.leela_s-602B             399,433    65.1%    65.1%   65.2%  24.92%    77     19
+648.exchange2_s-1712B         17,640    95.7%    96.3%   98.5%  34.64%    12      0
+648.exchange2_s-584B          32,079    85.8%    86.2%   88.5%  35.43%    66     12
+648.exchange2_s-72B           27,367    84.6%    85.1%   87.4%  34.69%    78     19
+657.xz_s-2302B               471,430    94.7%    94.7%   94.8%  60.83%    25      0
+657.xz_s-4994B               607,736    96.4%    96.4%   96.5%  69.52%    15      0
+hard = branches covering 90% of the trace's mispredictions; never = of those, never activated

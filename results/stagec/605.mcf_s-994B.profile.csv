@@ -1,0 +1,6 @@
+pc,executions,taken_pct,flip_pct,run_taken,run_not_taken,shape,tage_mispred,tage_test_acc,best_feature,best_acc,gap_vs_tage
+40638e,733236,44.16,44.41,1.99,2.51,forward,233732,74.19,local+global 4+8,71.35,-2.85
+406fae,674056,46.73,44.93,2.08,2.37,forward,209642,74.06,local+global 4+16,63.73,-10.32
+402453,1574926,5.72,6.73,1.7,28.02,forward,73862,92.31,local+global 8+16,90.64,-1.67
+40245a,1484848,8.39,6.58,2.55,27.85,forward,68325,91.67,local 12,84.59,-7.08
+408408,75758,35.98,47.08,1.53,2.72,forward,27451,64.24,path 32,64.45,0.22

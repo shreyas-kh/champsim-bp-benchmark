@@ -1,0 +1,665 @@
+diff --git a/cbp_value_bench2.py b/cbp_value_bench2.py
+new file mode 100644
+index 0000000..5874595
+--- /dev/null
++++ b/cbp_value_bench2.py
+@@ -0,0 +1,272 @@
++#!/usr/bin/env python3
++"""
++cbp_value_bench2.py: stage-2 test bench on CBP2025 with REALISTIC value prediction (probe v2 logs).
++
++  python3 cbp_value_bench2.py [results_dir]     (inside the cbp2025 folder, after run_cbp2.sh, default results_cbp2)
++
++Inputs : results_cbp2/<category>__<trace>.{bin.gz,json}
++Output : results_cbp2/value_bench2.txt
++
++For each routed branch we know the two "leaf" values its condition is computed from, whether each was
++ready when the branch was predicted, and what four value predictors (last value, stride, 2-delta stride,
++order-2 context) had guessed for it at fetch time, from committed state only, with a confidence (0-7).
++A leaf's usable value = its true value if ready, otherwise a predictor's guess.
++
++Sections
++  A  gate coverage on CBP2025 and overall value-predictor accuracy
++  A2 value-predictor accuracy and coverage on the compare operands (leaves) of ROUTED branches only,
++     overall and at high confidence (conf >= 6, conf = 7)
++  B  how often each predictor gets the leaf RELATION right (a<b, a=b, a>b ...) on routed mispredictions
++  B2 the same, split by how many older copies of the leaf's producer were in flight at its fetch
++     (largest over the branch's leaves that were not ready, buckets 0, 1-3, 4-15, 16+)
++  B3 the same, split by whether the leaf values themselves were exact: how often the relation is still
++     right when a value is wrong (how much "relation is easier than value" helps)
++  C  per-program tables (branch hash + TAGE prediction + predicted relation [+ confidence]), learned on the
++     first half of each trace and tested on the second half: net gain, % of all mispredictions
++  D  one fixed design for every program (no per-program training):
++       per gated branch, an online mini-table remembers which way the branch went the last 8 times it
++       had the same predicted relation and the same TAGE prediction (8-bit history per slot);
++       a small UNIVERSAL policy table, trained offline (offline RL with gamma = 0), decides per execution
++       whether to follow that proposal or defer to TAGE. State: proposal strength, agrees-with-TAGE,
++       value-predictor confidence, TAGE confidence. Tested leave-one-category-out and on 5 trace folds.
++"""
++import glob, gzip, json, os, sys
++import numpy as np
++
++RES = sys.argv[1] if len(sys.argv) > 1 else 'results_cbp2'
++LEAF = np.dtype([('reg', '<u2'), ('cls', 'u1'), ('ready', 'u1'), ('dist', '<u4'), ('value', '<u8'), ('pc', '<u8'),
++                 ('pred', '<u8', (4,)), ('conf', 'u1', (4,)), ('has_pred', 'u1'), ('inflight', 'u1'), ('pad', 'u1', (2,))])
++BR = np.dtype([('seq', '<u8'), ('pc', '<u8'), ('taken', 'u1'), ('pred', 'u1'), ('routed', 'u1'), ('active', 'u1'),
++               ('conf', 'u1'), ('hitbank', 'u1'), ('scflip', 'u1'), ('flags_branch', 'u1'), ('leaf', LEAF, (2,))])
++assert LEAF.itemsize == 64 and BR.itemsize == 152
++NONE = 255
++PRED_NAMES = ['last value', 'stride', '2-delta stride', 'context (order 2)', 'most confident of the four']
++
++def load(path):
++    with gzip.open(path, 'rb') if path.endswith('.gz') else open(path, 'rb') as f:
++        raw = f.read()
++    if raw[:8] != b'CBPPRB02': raise ValueError(f'{path}: not a probe v2 log')
++    n = (len(raw) - 8) // BR.itemsize
++    return np.frombuffer(raw[8:8 + n * BR.itemsize], dtype=BR)
++
++def relation(a, b, a_ok, b_ok):
++    a = a.view(np.int64); b = b.view(np.int64)
++    rel2 = np.select([a < b, a == b], [0, 1], 2)
++    rel1 = np.select([a == 0, a < 0], [3, 4], 5)
++    return np.where(a_ok & b_ok, rel2, np.where(a_ok, rel1, 6)).astype(np.int64)
++
++def leaf_values(r, which):
++    """usable leaf values: true if ready, else predictor `which` (0-3) or 4 = most confident; 'oracle' = true always."""
++    L = r['leaf']; ok = L['cls'] != NONE
++    true = L['value']
++    if which == 'oracle':
++        return true, ok, np.full(ok.shape, 8)
++    if which == 4:
++        pick = np.argmax(L['conf'], axis=2)
++        guess = np.take_along_axis(L['pred'], pick[..., None], axis=2)[..., 0]
++        conf = np.take_along_axis(L['conf'], pick[..., None], axis=2)[..., 0]
++    else:
++        guess = L['pred'][..., which]; conf = L['conf'][..., which]
++    ready = L['ready'] == 1
++    usable = ok & (ready | (L['has_pred'] == 1))
++    vals = np.where(ready, true, guess)
++    conf = np.where(ready, 8, np.where(L['has_pred'] == 1, conf, 0))
++    return vals, usable, conf
++
++def raw_guess(L, which):
++    """what predictor `which` (0-3, or 4 = most confident of the four) guessed for each leaf, and its confidence"""
++    if which == 4:
++        pick = np.argmax(L['conf'], axis=2)
++        return (np.take_along_axis(L['pred'], pick[..., None], axis=2)[..., 0],
++                np.take_along_axis(L['conf'], pick[..., None], axis=2)[..., 0])
++    return L['pred'][..., which], L['conf'][..., which]
++
++INF_NAMES = ['all leaves ready', '0 in flight', '1-3 in flight', '4-15 in flight', '16+ in flight']
++def inflight_bucket(r):
++    """per branch: 0 if every leaf was ready, else 1-4 by the largest in-flight count over its not-ready leaves"""
++    L = r['leaf']; pend = (L['cls'] != NONE) & (L['ready'] != 1)
++    inf = np.where(pend, L['inflight'].astype(np.int64), -1).max(axis=1)
++    return np.select([inf < 0, inf == 0, inf <= 3, inf <= 15], [0, 1, 2, 3], 4).astype(np.int64)
++
++def branch_conf(conf, ok):
++    c = np.where(ok, conf, 99).min(axis=1)
++    c = np.where(ok.any(axis=1), c, 0)
++    return np.select([c >= 8, c >= 6, c >= 3], [3, 2, 1], 0).astype(np.int64)
++
++def table_gain(key, taken, tc, use, min_n=8):
++    """per-program table: learn on first half, score on second half. Vectorised. Returns (fixed, broken)."""
++    n = len(key); h = n // 2
++    tr = np.zeros(n, bool); tr[:h] = True
++    tr &= use; te = use.copy(); te[:h] = False
++    if not tr.any() or not te.any(): return 0, 0
++    u, iv = np.unique(key[tr], return_inverse=True)
++    N = np.bincount(iv, minlength=len(u)); TK = np.bincount(iv, weights=taken[tr], minlength=len(u)); TC = np.bincount(iv, weights=tc[tr], minlength=len(u))
++    gT, gN = TK - TC, (N - TK) - TC
++    act = np.where((gT >= gN) & (gT > 0), 1, np.where(gN > 0, 0, -1)); act[N < min_n] = -1
++    pos = np.searchsorted(u, key[te]); pos = np.minimum(pos, len(u) - 1)
++    a = np.where(u[pos] == key[te], act[pos], -1)
++    t2, c2 = taken[te], tc[te]
++    over = a >= 0
++    right = (a == t2) & over
++    return int((right & ~c2).sum()), int((over & ~right & c2).sum())
++
++def recent_votes(key, taken, k=8):
++    """for each record: how many of the previous k records with the same key were taken, and how many there were."""
++    n = len(key)
++    order = np.argsort(key, kind='stable'); ks = key[order]; ts = taken[order].astype(np.int64)
++    newg = np.r_[True, ks[1:] != ks[:-1]]; start = np.flatnonzero(newg)[np.cumsum(newg) - 1]
++    i = np.arange(n); cs = np.r_[0, np.cumsum(ts)]
++    lo = np.maximum(start, i - k)
++    t_cnt = cs[i] - cs[lo]; n_cnt = i - lo
++    out_t = np.empty(n, np.int64); out_n = np.empty(n, np.int64)
++    out_t[order] = t_cnt; out_n[order] = n_cnt
++    return out_t, out_n
++
++def main():
++    files = sorted(glob.glob(os.path.join(RES, '*.bin.gz')))
++    if not files: sys.exit(f"no logs in {RES}/ (run run_cbp2.sh first)")
++    lines = []
++    def P(x=''): lines.append(x); print(x)
++    P('=' * 100); P('CBP2025 STAGE-2 BENCH v2: realistic value prediction'); P('=' * 100)
++    tot = dict(cond=0, miss=0, routed=0, routed_miss=0, active_miss=0, vp_made=0); vpr = np.zeros(4)
++    C_rows, D_rows = [], []
++    variants = ['oracle', 0, 1, 2, 3, 4]
++    A2_POPS = ['with a prediction', 'not ready (prediction used)']
++    A2 = {(p, v): np.zeros(6, np.int64) for p in A2_POPS for v in range(5)}   # n, right, n6, right6, n7, right7
++    B2 = {v: np.zeros((len(INF_NAMES), 2), np.int64) for v in range(5)}       # per bucket: misses, relation right
++    B3 = {v: np.zeros(4, np.int64) for v in range(5)}                          # values exact, rel right | exact, value wrong, rel right | wrong
++    for f in files:
++        base = f[:-len('.bin.gz')]; name = os.path.basename(base); cat = name.split('__')[0]
++        S = json.load(open(base + '.json'))
++        for k in tot: tot[k] += S.get(k, 0)
++        vpr += np.array(S.get('vp_right', [0, 0, 0, 0]))
++        r = load(f); r = r[r['routed'] == 1]
++        if len(r) == 0: continue
++        taken = r['taken'].astype(bool); tc = r['pred'] == r['taken']; miss = ~tc
++        pch = (((r['pc'] >> np.uint64(2)) ^ (r['pc'] >> np.uint64(12))) & np.uint64(0x3ff)).astype(np.int64)
++        tp = r['pred'].astype(np.int64)
++        L = r['leaf']; ok = L['cls'] != NONE
++        true_rel = relation(L['value'][:, 0], L['value'][:, 1], ok[:, 0], ok[:, 1])
++        hp = ok & (L['has_pred'] == 1); nr = hp & (L['ready'] != 1)
++        bucket = inflight_bucket(r)
++        for v in range(5):
++            g, gc = raw_guess(L, v); gr = g == L['value']
++            for pop, m in zip(A2_POPS, (hp, nr)):
++                h6, h7 = m & (gc >= 6), m & (gc == 7)
++                A2[(pop, v)] += [m.sum(), (gr & m).sum(), h6.sum(), (gr & h6).sum(), h7.sum(), (gr & h7).sum()]
++            vals, usable, _ = leaf_values(r, v)
++            rr = relation(vals[:, 0], vals[:, 1], usable[:, 0], usable[:, 1]) == true_rel
++            exact = (~ok | (usable & (vals == L['value']))).all(axis=1)
++            B2[v][:, 0] += np.bincount(bucket[miss], minlength=len(INF_NAMES))
++            B2[v][:, 1] += np.bincount(bucket[miss & rr], minlength=len(INF_NAMES))
++            B3[v] += [(miss & exact).sum(), (miss & exact & rr).sum(), (miss & ~exact).sum(), (miss & ~exact & rr).sum()]
++        row = {'cat': cat, 'name': name, 'miss': S['miss'], 'routed_miss': int(miss.sum())}
++        for v in variants:
++            vals, usable, conf = leaf_values(r, v)
++            rel = relation(vals[:, 0], vals[:, 1], usable[:, 0], usable[:, 1])
++            bc = branch_conf(conf, usable)
++            vn = v if v == 'oracle' else PRED_NAMES[v]
++            row[('relright', vn)] = int(((rel == true_rel) & miss).sum())
++            k0 = (pch << 1 | tp) << 3 | rel
++            row[('tab', vn)] = table_gain(k0, taken, tc, np.ones(len(r), bool))
++            row[('tabc', vn)] = table_gain(k0 << 2 | bc, taken, tc, np.ones(len(r), bool))
++            if v in ('oracle', 4):
++                # D: online per-branch mini-table + universal policy features
++                t_cnt, n_cnt = recent_votes((pch << 1 | tp) << 3 | rel, taken)
++                prop = 2 * t_cnt > n_cnt
++                strength = np.abs(2 * t_cnt - n_cnt)
++                sb = np.select([n_cnt == 0, strength < 2, strength < 4, strength < 6], [0, 0, 1, 2], 3)
++                agree = (prop.astype(np.int64) == tp)
++                state = ((sb * 2 + agree) * 4 + bc) * 4 + r['conf'].astype(np.int64)
++                D_rows.append({'cat': cat, 'name': name, 'v': vn, 'state': state, 'follow_right': (prop == taken) & (n_cnt > 0),
++                               'tc': tc, 'miss': S['miss']})
++        C_rows.append(row)
++    M = tot['miss']; Mh2 = M / 2
++    P(f"{len(files)} traces. Gate: routed {100 * tot['routed'] / tot['cond']:.1f}% of conditional branches, "
++      f"covering {100 * tot['routed_miss'] / M:.1f}% of mispredictions (active: {100 * tot['active_miss'] / M:.1f}%)")
++    if tot['vp_made']:
++        P("value-predictor accuracy over ALL value-producing instructions: " +
++          ", ".join(f"{PRED_NAMES[i]} {100 * vpr[i] / tot['vp_made']:.1f}%" for i in range(4)))
++    pct = lambda a, b: f"{100 * a / b:5.1f}%" if b else '    -'
++    P("\nA2. value-predictor accuracy on the compare operands (leaves) of ROUTED branches only")
++    P("    coverage = share of leaves at that confidence, accuracy = share of those predicted exactly")
++    for pop in A2_POPS:
++        P(f"   leaves {pop}: {A2[(pop, 0)][0]} leaves")
++        P(f"   {'predictor':<30}{'accuracy':>10}{'cov conf>=6':>13}{'acc conf>=6':>13}{'cov conf=7':>12}{'acc conf=7':>12}")
++        for v in range(5):
++            n, r_, n6, r6, n7, r7 = A2[(pop, v)]
++            P(f"   {PRED_NAMES[v]:<30}{pct(r_, n):>10}{pct(n6, n):>13}{pct(r6, n6):>13}{pct(n7, n):>12}{pct(r7, n7):>12}")
++    RM = sum(x['routed_miss'] for x in C_rows)
++    P("\nB. on routed MISPREDICTIONS: how often the usable leaf values give the correct relation (a<b, a=b, ...)")
++    for v in variants:
++        vn = v if v == 'oracle' else PRED_NAMES[v]
++        P(f"   {vn:<30} {100 * sum(x[('relright', vn)] for x in C_rows) / max(RM, 1):6.1f}%")
++    P("\nB2. relation right on routed mispredictions, by in-flight count of the not-ready leaves")
++    P("    (largest over the branch's leaves, counted at the leaf's fetch, 'all leaves ready' needs no prediction)")
++    P(f"   {'in flight':<18}{'share':>8}" + ''.join(f"{n.split(' (')[0][:14]:>16}" for n in PRED_NAMES))
++    for b, bn in enumerate(INF_NAMES):
++        nb = B2[0][b, 0]
++        P(f"   {bn:<18}{pct(nb, RM):>8}" + ''.join(f"{pct(B2[v][b, 1], nb):>16}" for v in range(5)))
++    P("\nB3. relation right on routed mispredictions, by whether the leaf values were exact")
++    P(f"   {'predictor':<30}{'values exact':>14}{'rel right':>11}{'value wrong':>13}{'rel right':>11}{'added by relation':>19}")
++    for v in range(5):
++        ne, re_, nw, rw = B3[v]
++        P(f"   {PRED_NAMES[v]:<30}{pct(ne, RM):>14}{pct(re_, ne):>11}{pct(nw, RM):>13}{pct(rw, nw):>11}{pct(rw, RM):>19}")
++    P("   (value wrong = at least one leaf neither ready nor predicted exactly. 'added by relation' = misses where a value")
++    P("    is wrong but the relation is still right, as a share of all routed misses: the gain over needing exact values)")
++    P("\nC. per-program tables (first half -> second half), net gain as % of all mispredictions (second-half base, approx.)")
++    P(f"   {'leaf values from':<30}{'relation only':>22}{'relation + confidence':>26}")
++    for v in variants:
++        vn = v if v == 'oracle' else PRED_NAMES[v]
++        f1 = sum(x[('tab', vn)][0] for x in C_rows); b1 = sum(x[('tab', vn)][1] for x in C_rows)
++        f2 = sum(x[('tabc', vn)][0] for x in C_rows); b2 = sum(x[('tabc', vn)][1] for x in C_rows)
++        P(f"   {vn:<30}{100 * (f1 - b1) / Mh2:>+9.2f}% (fix {100 * f1 / Mh2:4.1f})"
++          f"{100 * (f2 - b2) / Mh2:>+12.2f}% (fix {100 * f2 / Mh2:4.1f})")
++    P("\n   per category, relation + confidence (net % of the category's mispredictions):")
++    P(f"     {'category':<10}" + ''.join(f"{(v if v == 'oracle' else PRED_NAMES[v]).split(' (')[0][:14]:>16}" for v in variants))
++    for c in sorted({x['cat'] for x in C_rows}):
++        rr = [x for x in C_rows if x['cat'] == c]; mh = sum(x['miss'] for x in rr) / 2
++        cells = []
++        for v in variants:
++            vn = v if v == 'oracle' else PRED_NAMES[v]
++            f2 = sum(x[('tabc', vn)][0] for x in rr); b2 = sum(x[('tabc', vn)][1] for x in rr)
++            cells.append(f"{100 * (f2 - b2) / max(mh, 1):>+15.2f}%")
++        P(f"     {c:<10}" + ''.join(cells))
++
++    P("\nD. ONE FIXED DESIGN FOR ALL PROGRAMS: online per-branch mini-tables + an offline-trained universal policy")
++    NS = 4 * 2 * 4 * 4
++    for vn in ['oracle', PRED_NAMES[4]]:
++        R = [d for d in D_rows if d['v'] == vn]
++        if not R: continue
++        cats = sorted({d['cat'] for d in R})
++        names = sorted({d['name'] for d in R}); fold = {n: i % 5 for i, n in enumerate(names)}
++        def stats(rows):
++            n = np.zeros(NS); g = np.zeros(NS)
++            for d in rows:
++                n += np.bincount(d['state'], minlength=NS)
++                g += np.bincount(d['state'], weights=d['follow_right'].astype(float) - d['tc'].astype(float), minlength=NS)
++            return n, g
++        for split_name, groups in [('leave one category out', [[d for d in R if d['cat'] == c] for c in cats]),
++                                   ('5 folds of traces', [[d for d in R if fold[d['name']] == k] for k in range(5)])]:
++            fixed = broken = 0.0
++            cat_fb = {}
++            for gi, test in enumerate(groups):
++                train = [d for j, grp in enumerate(groups) if j != gi for d in grp]
++                n, g = stats(train)
++                follow = (g > 0) & (n >= 30)
++                for d in test:
++                    use = follow[d['state']]
++                    fx = (use & d['follow_right'] & ~d['tc']).sum(); bk = (use & ~d['follow_right'] & d['tc']).sum()
++                    fixed += fx; broken += bk
++                    cf = cat_fb.setdefault(d['cat'], [0, 0]); cf[0] += fx; cf[1] += bk
++            P(f"   leaves from {vn:<28} [{split_name:<22}] fixed {100 * fixed / M:5.2f}%  broken {100 * broken / M:5.2f}%  "
++              f"NET {100 * (fixed - broken) / M:+6.2f}% of all mispredictions")
++            cat_miss = {c: sum(x['miss'] for x in C_rows if x['cat'] == c) for c in cats}
++            P("      per category (net % of the category's mispredictions): " +
++              ", ".join(f"{c} {100 * (cat_fb[c][0] - cat_fb[c][1]) / max(cat_miss[c], 1):+.2f}%" for c in cats if c in cat_fb))
++    P("   (whole traces; the mini-tables warm up online; the policy has 128 states x 1 bit)")
++    open(os.path.join(RES, 'value_bench2.txt'), 'w').write('\n'.join(lines) + '\n')
++    print(f"\nwritten: {RES}/value_bench2.txt")
++
++if __name__ == '__main__':
++    main()
+diff --git a/cond_branch_predictor_interface.cc b/cond_branch_predictor_interface.cc
+index b189157..6df84b7 100644
+--- a/cond_branch_predictor_interface.cc
++++ b/cond_branch_predictor_interface.cc
+@@ -19,6 +19,7 @@
+ #include "lib/sim_common_structs.h"
+ #include "cbp2016_tage_sc_l.h"
+ #include "my_cond_branch_predictor.h"
++#include "probe_gate.h"
+ #include <cassert>
+ 
+ //
+@@ -32,6 +33,7 @@ void beginCondDirPredictor()
+     // setup sample_predictor
+     cbp2016_tage_sc_l.setup();
+     cond_predictor_impl.setup();
++    cbp_probe.begin();
+ }
+ 
+ //
+@@ -42,6 +44,7 @@ void beginCondDirPredictor()
+ //
+ void notify_instr_fetch(uint64_t seq_no, uint8_t piece, uint64_t pc, const uint64_t fetch_cycle)
+ {
++    cbp_probe.on_fetch(seq_no, piece, pc);
+ }
+ 
+ //
+@@ -55,6 +58,7 @@ bool get_cond_dir_prediction(uint64_t seq_no, uint8_t piece, uint64_t pc, const
+ {
+     const bool tage_sc_l_pred =  cbp2016_tage_sc_l.predict(seq_no, piece, pc);
+     const bool my_prediction = cond_predictor_impl.predict(seq_no, piece, pc, tage_sc_l_pred);
++    cbp_probe.on_predict(seq_no, piece, pc, pred_cycle, my_prediction, cbp2016_tage_sc_l, MedConf);
+     return my_prediction;
+ }
+ 
+@@ -137,6 +141,7 @@ void notify_agen_complete(uint64_t seq_no, uint8_t piece, uint64_t pc, const Dec
+ // At the moment, we do not consider updating any other structure, but the contestants are allowed to  update any other predictor state.
+ void notify_instr_execute_resolve(uint64_t seq_no, uint8_t piece, uint64_t pc, const bool pred_dir, const ExecuteInfo& _exec_info, const uint64_t execute_cycle)
+ {
++    cbp_probe.on_execute(seq_no, piece, pc, pred_dir, _exec_info, execute_cycle);
+     const bool is_branch = is_br(_exec_info.dec_info.insn_class);
+     if(is_branch)
+     {
+@@ -163,6 +168,7 @@ void notify_instr_execute_resolve(uint64_t seq_no, uint8_t piece, uint64_t pc, c
+ // For the sample predictor implementation, we do not leverage commit information
+ void notify_instr_commit(uint64_t seq_no, uint8_t piece, uint64_t pc, const bool pred_dir, const ExecuteInfo& _exec_info, const uint64_t commit_cycle)
+ {
++    cbp_probe.on_commit(seq_no, piece, pc, _exec_info);
+ }
+ 
+ //
+@@ -175,4 +181,5 @@ void endCondDirPredictor ()
+ {
+     cbp2016_tage_sc_l.terminate();
+     cond_predictor_impl.terminate();
++    cbp_probe.end();
+ }
+diff --git a/probe_gate.h b/probe_gate.h
+new file mode 100644
+index 0000000..f946339
+--- /dev/null
++++ b/probe_gate.h
+@@ -0,0 +1,323 @@
++// probe_gate.h (v2): stage-1 gate + value-prediction logger for the CBP2025 framework.
++// Included by cond_branch_predictor_interface.cc. Does NOT change any prediction.
++//
++// New in v2: a realistic value predictor runs over EVERY instruction that writes a register.
++//   * it predicts at FETCH, from state built only from instructions that already COMMITTED
++//     (no peeking), and is trained at commit
++//   * four predictors per static instruction: last value, stride, 2-delta stride, and an
++//     order-2 context predictor (FCM: the value that followed the same two previous values)
++//   * each has a 3-bit confidence counter (incremented when right, reset when wrong)
++// For every routed conditional branch the log records the two values its condition depends on
++// ("leaves": the compare's operands for a flags branch, otherwise the branch's own source
++// registers), their true values, whether they were ready at prediction time, and what each
++// value predictor had guessed for them, with confidence.
++//
++// Environment variables (unchanged from v1):
++//   CBP_PROBE_LOG=<path>, CBP_PROBE_LOG_ALL=1, CBP_PROBE_SUMMARY=<path>, CBP_PROBE_WARMUP=<instr>
++#pragma once
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <unordered_map>
++#include <vector>
++#include <algorithm>
++#include "lib/sim_common_structs.h"
++
++namespace probe {
++
++constexpr int GATE_N = 32;
++constexpr uint64_t GATE_AGE = 65536;
++constexpr int GATE_ACTIVE = 2;
++constexpr uint8_t CLS_NONE = 255;
++constexpr int RFFLAGS_REG = 64;
++constexpr int NPRED = 4;                 // last, stride, 2-delta, context
++constexpr int FCM_BITS = 18;             // 256K-entry shared context table
++
++static inline uint64_t uid(uint64_t seq, uint8_t piece) { return (seq << 4) | (piece & 0xF); }
++// value-predictor key: the pieces of one instruction write different values, so they get separate entries
++static inline uint64_t vpkey(uint64_t pc, uint8_t piece) { return pc ^ ((uint64_t)piece << 56); }
++static inline uint64_t mix(uint64_t x) { x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33; return x; }
++
++// ---------------------------------------------------------------- stage-1 gate (unchanged)
++struct Gate {
++  struct E { uint64_t pc = 0; uint8_t ctr = 0; uint8_t hist = 0; bool valid = false; };
++  E t[GATE_N];
++  std::unordered_map<uint64_t, uint8_t> cand;
++  uint64_t resolved = 0;
++  E* find(uint64_t pc) { for (auto& e : t) if (e.valid && e.pc == pc) return &e; return nullptr; }
++  bool active(uint64_t pc) { E* e = find(pc); return e && e->ctr >= GATE_ACTIVE; }
++  bool missed_recently(uint64_t pc) { E* e = find(pc); return e && e->hist != 0; }
++  void age() {
++    for (auto& e : t) if (e.valid) e.ctr >>= 1;
++    for (auto it = cand.begin(); it != cand.end();) { it->second >>= 1; if (!it->second) it = cand.erase(it); else ++it; }
++  }
++  void resolve(uint64_t pc, bool miss) {
++    if (++resolved % GATE_AGE == 0) age();
++    E* e = find(pc);
++    if (e) { e->hist = (uint8_t)((e->hist << 1) | (miss ? 1 : 0)); if (miss && e->ctr < 255) e->ctr++; return; }
++    if (!miss) return;
++    for (auto& x : t) if (!x.valid) { x = E{pc, 1, 1, true}; return; }
++    unsigned c = std::min<unsigned>(255, (unsigned)cand[pc] + 1);
++    E* v = &t[0];
++    for (auto& x : t) if (x.ctr < v->ctr) v = &x;
++    if (c > v->ctr) { if (v->ctr) cand[v->pc] = v->ctr; *v = E{pc, (uint8_t)c, 1, true}; cand.erase(pc); }
++    else cand[pc] = (uint8_t)c;
++    if (cand.size() > 4 * GATE_N) {
++      auto m = std::min_element(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.second < b.second; });
++      cand.erase(m);
++    }
++  }
++};
++
++// ---------------------------------------------------------------- value predictor (per static instruction)
++struct VPEntry {
++  uint64_t last = 0, prev = 0, stride = 0, s2 = 0, s2_cand = 0;
++  uint32_t seen = 0;
++  uint8_t conf[NPRED] = {0, 0, 0, 0};
++};
++struct VPPred { uint64_t v[NPRED]; uint8_t conf[NPRED]; uint8_t valid; uint8_t inflight; };
++
++struct ValuePredictor {
++  std::unordered_map<uint64_t, VPEntry> tab;
++  std::vector<uint64_t> fcm = std::vector<uint64_t>(1u << FCM_BITS, 0);
++  static uint32_t fidx(uint64_t pc, uint64_t a, uint64_t b) { return (uint32_t)(mix(pc ^ mix(a) * 3 ^ mix(b) * 7) & ((1u << FCM_BITS) - 1)); }
++  // prediction for the instance of pc being fetched now, from committed state only.
++  // `ahead` = older instances of the same instruction still in flight (fetched, not committed):
++  // stride predictors extrapolate over them and the context predictor chains through them.
++  bool predict(uint64_t pc, uint32_t ahead, VPPred& p) {
++    auto it = tab.find(pc);
++    if (it == tab.end() || it->second.seen == 0) { p.valid = 0; return false; }
++    const VPEntry& e = it->second;
++    const uint64_t steps = (uint64_t)ahead + 1;
++    p.v[0] = e.last;
++    p.v[1] = e.last + e.stride * steps;
++    p.v[2] = e.last + e.s2 * steps;
++    if (e.seen >= 2) {
++      uint64_t a = e.prev, b = e.last;
++      for (uint32_t i = 0; i < std::min<uint32_t>(ahead + 1, 8); i++) { uint64_t c = fcm[fidx(pc, a, b)]; a = b; b = c; }
++      p.v[3] = b;
++    } else {
++      p.v[3] = e.last;
++    }
++    p.inflight = (uint8_t)std::min<uint32_t>(ahead, 255);
++    for (int i = 0; i < NPRED; i++) p.conf[i] = e.conf[i];
++    p.valid = 1;
++    return true;
++  }
++  // train at commit with the true value; `made` is what was predicted at this instance's fetch
++  void train(uint64_t pc, uint64_t value, const VPPred* made) {
++    VPEntry& e = tab[pc];
++    if (made && made->valid)
++      for (int i = 0; i < NPRED; i++) e.conf[i] = (made->v[i] == value) ? (uint8_t)std::min(7, e.conf[i] + 1) : 0;
++    if (e.seen >= 2) fcm[fidx(pc, e.prev, e.last)] = value;
++    if (e.seen >= 1) {
++      uint64_t s = value - e.last;
++      if (s == e.s2_cand) e.s2 = s;           // 2-delta: adopt a stride only after seeing it twice in a row
++      e.s2_cand = s;
++      e.stride = s;
++    }
++    e.prev = e.last; e.last = value;
++    if (e.seen < 0xFFFFFFFFu) e.seen++;
++  }
++};
++
++// ---------------------------------------------------------------- committed register file with producer info
++struct Prod {
++  uint64_t value = 0, pc = 0, seq = 0, exec = 0;
++  uint8_t cls = CLS_NONE;
++  VPPred vp{};      // value predictions made for this instance at its fetch
++};
++struct RFEntry {
++  Prod p;
++  Prod src[2];
++  uint16_t src_reg[2] = {0xFFFF, 0xFFFF};
++};
++
++#pragma pack(push, 1)
++struct LeafRec {     // 64 bytes
++  uint16_t reg; uint8_t cls; uint8_t ready; uint32_t dist;
++  uint64_t value; uint64_t pc;
++  uint64_t pred[NPRED]; uint8_t conf[NPRED];
++  uint8_t has_pred; uint8_t inflight; uint8_t pad[2];
++};
++struct BrRec2 {      // 24 + 2*64 = 152 bytes
++  uint64_t seq; uint64_t pc;
++  uint8_t taken, pred, routed, active, conf, hitbank, scflip, flags_branch;
++  LeafRec leaf[2];
++};
++#pragma pack(pop)
++static_assert(sizeof(LeafRec) == 64, "LeafRec must be 64 bytes");
++static_assert(sizeof(BrRec2) == 152, "BrRec2 must be 152 bytes");
++
++struct PredInfo { uint64_t cycle; uint8_t pred, routed, active, conf, hitbank, scflip; };
++
++struct Probe {
++  Gate gate;
++  ValuePredictor vp;
++  std::vector<RFEntry> rf = std::vector<RFEntry>(256);
++  std::unordered_map<uint64_t, uint64_t> exec_cycle;
++  std::unordered_map<uint64_t, PredInfo> pred;
++  std::unordered_map<uint64_t, VPPred> vpred;   // uid -> value predictions made at fetch (until commit)
++  std::unordered_map<uint64_t, uint32_t> inflight; // pc -> instances fetched but not yet committed
++  FILE* log = nullptr; bool log_all = false; const char* summary = nullptr; uint64_t warmup = 0;
++  uint64_t committed = 0, n_cond = 0, n_miss = 0, n_routed = 0, n_routed_miss = 0, n_active = 0, n_active_miss = 0, n_logged = 0;
++  uint64_t vp_made = 0, vp_right[NPRED] = {0, 0, 0, 0};
++  // drift and accuracy diagnostics, only with CBP_PROBE_DIAG=<path>
++  FILE* diag = nullptr;
++  std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> fc;   // (pc, piece) -> (fetches, commits)
++  uint64_t d_fetch = 0, d_commit = 0, d_underflow = 0, iv_n = 0, iv_sum = 0, iv_max = 0;
++  static constexpr int NB = 7;                                         // in-flight buckets 0,1,2-3,4-7,8-15,16-63,64+
++  static int bucket(uint32_t a) { return a == 0 ? 0 : a == 1 ? 1 : a < 4 ? 2 : a < 8 ? 3 : a < 16 ? 4 : a < 64 ? 5 : 6; }
++  uint64_t b_made[NB] = {}, b_right[NB][NPRED] = {}, c_made[12] = {}, c_right[12][NPRED] = {};
++
++  void begin() {
++    if (const char* p = std::getenv("CBP_PROBE_LOG")) { log = std::fopen(p, "wb"); if (log) std::fwrite("CBPPRB02", 1, 8, log); }
++    log_all = std::getenv("CBP_PROBE_LOG_ALL") != nullptr;
++    summary = std::getenv("CBP_PROBE_SUMMARY");
++    if (const char* w = std::getenv("CBP_PROBE_WARMUP")) warmup = std::strtoull(w, nullptr, 10);
++    if (const char* d = std::getenv("CBP_PROBE_DIAG")) diag = std::fopen(d, "w");
++  }
++
++  void on_fetch(uint64_t seq, uint8_t piece, uint64_t pc) {
++    const uint64_t vk = vpkey(pc, piece);
++    uint32_t& k = inflight[vk];
++    if (diag) { fc[vk].first++; d_fetch++; iv_n++; iv_sum += k; iv_max = std::max<uint64_t>(iv_max, k); }
++    VPPred p{};
++    if (vp.predict(vk, k, p)) vpred[uid(seq, piece)] = p;
++    k++;
++  }
++
++  template <class TAGE>
++  void on_predict(uint64_t seq, uint8_t piece, uint64_t pc, uint64_t cycle, bool final_pred, const TAGE& t, bool medconf) {
++    const bool act = gate.active(pc);
++    const bool high = t.HighConf;
++    const bool routed = act && (!high || gate.missed_recently(pc));
++    uint8_t conf = high ? 0 : (medconf ? 1 : (t.LowConf ? 2 : 3));
++    pred[uid(seq, piece)] = PredInfo{cycle, (uint8_t)final_pred, (uint8_t)routed, (uint8_t)act, conf,
++                                     (uint8_t)t.HitBank, (uint8_t)(final_pred != t.pred_inter)};
++  }
++
++  void on_execute(uint64_t seq, uint8_t piece, uint64_t pc, bool pred_dir, const ExecuteInfo& ei, uint64_t cycle) {
++    exec_cycle[uid(seq, piece)] = cycle;
++    if (is_cond_br(ei.dec_info.insn_class)) gate.resolve(pc, pred_dir != ei.taken.value());
++  }
++
++  LeafRec make(uint16_t reg, const Prod& p, uint64_t br_seq, uint64_t br_cycle) {
++    LeafRec s{};
++    s.reg = reg; s.cls = p.cls; s.value = p.value; s.pc = p.pc;
++    s.ready = (p.cls != CLS_NONE && p.exec <= br_cycle) ? 1 : 0;
++    s.dist = (p.cls != CLS_NONE && br_seq > p.seq) ? (uint32_t)std::min<uint64_t>(br_seq - p.seq, 0xFFFFFFFFu) : 0xFFFFFFFFu;
++    s.has_pred = p.vp.valid; s.inflight = p.vp.inflight;
++    for (int i = 0; i < NPRED; i++) { s.pred[i] = p.vp.valid ? p.vp.v[i] : 0; s.conf[i] = p.vp.valid ? p.vp.conf[i] : 0; }
++    return s;
++  }
++
++  void on_commit(uint64_t seq, uint8_t piece, uint64_t pc, const ExecuteInfo& ei) {
++    const uint64_t u = uid(seq, piece);
++    uint64_t ex = 0;
++    if (auto it = exec_cycle.find(u); it != exec_cycle.end()) { ex = it->second; exec_cycle.erase(it); }
++    VPPred made{}; made.valid = 0;
++    if (auto it = vpred.find(u); it != vpred.end()) { made = it->second; vpred.erase(it); }
++    const uint64_t vk = vpkey(pc, piece);
++    if (diag) { fc[vk].second++; d_commit++; }
++    if (auto it = inflight.find(vk); it != inflight.end() && it->second > 0) it->second--;
++    else if (diag) d_underflow++;                // a commit with no matching fetch would show up here
++    const auto& srcs = ei.dec_info.src_reg_info;
++    const bool measuring = committed >= warmup;
++    if (is_cond_br(ei.dec_info.insn_class)) {
++      auto it = pred.find(u);
++      if (it != pred.end()) {
++        const PredInfo pi = it->second; pred.erase(it);
++        const bool taken = ei.taken.value(), miss = pi.pred != taken;
++        if (measuring) {
++          n_cond++; n_miss += miss;
++          if (pi.active) { n_active++; n_active_miss += miss; }
++          if (pi.routed) { n_routed++; n_routed_miss += miss; }
++        }
++        if (log && measuring && (pi.routed || log_all)) {
++          BrRec2 r{};
++          r.seq = seq; r.pc = pc; r.taken = taken; r.pred = pi.pred; r.routed = pi.routed; r.active = pi.active;
++          r.conf = pi.conf; r.hitbank = pi.hitbank; r.scflip = pi.scflip;
++          const bool fl = !srcs.empty() && srcs[0] == RFFLAGS_REG;
++          r.flags_branch = fl;
++          if (fl) {   // leaves = the two operands of the instruction that set the flags
++            const RFEntry& e = rf[RFFLAGS_REG];
++            for (int j = 0; j < 2; j++) r.leaf[j] = make(e.src_reg[j], e.src[j], seq, pi.cycle);
++          } else {    // leaves = the branch's own source registers
++            for (int j = 0; j < 2; j++)
++              r.leaf[j] = j < (int)srcs.size() ? make((uint16_t)srcs[j], rf[srcs[j] & 0xFF].p, seq, pi.cycle) : make(0xFFFF, Prod{}, seq, pi.cycle);
++          }
++          std::fwrite(&r, sizeof r, 1, log); n_logged++;
++        }
++      }
++    }
++    if (ei.dec_info.dst_reg_info.has_value()) {
++      const uint64_t value = ei.dst_reg_value.value_or(0);
++      const int dst = (int)(ei.dec_info.dst_reg_info.value() & 0xFF);
++      RFEntry ne;
++      for (int j = 0; j < 2 && j < (int)srcs.size(); j++) { ne.src[j] = rf[srcs[j] & 0xFF].p; ne.src_reg[j] = (uint16_t)srcs[j]; }
++      ne.p.value = value; ne.p.pc = pc; ne.p.seq = seq; ne.p.exec = ex; ne.p.cls = (uint8_t)ei.dec_info.insn_class; ne.p.vp = made;
++      rf[dst] = ne;
++      if (dst != RFFLAGS_REG) {                 // value-predict real data, not the flags register
++        if (measuring && made.valid) { vp_made++; for (int i = 0; i < NPRED; i++) vp_right[i] += (made.v[i] == value); }
++        if (diag && measuring && made.valid) {
++          const int b = bucket(made.inflight), c = std::min<int>((int)ei.dec_info.insn_class, 11);
++          b_made[b]++; c_made[c]++;
++          for (int i = 0; i < NPRED; i++) { b_right[b][i] += (made.v[i] == value); c_right[c][i] += (made.v[i] == value); }
++        }
++        vp.train(vk, value, made.valid ? &made : nullptr);
++      }
++    }
++    if (ei.dec_info.insn_class != InstClass::undefInstClass) {
++      committed += (piece == 0);
++      if (diag && piece == 0 && committed % 10000000 == 0) diag_interval();
++    }
++  }
++
++  void diag_interval() {
++    uint64_t tot = 0, mx = 0, nz = 0;
++    for (auto& kv : inflight) if (kv.second) { tot += kv.second; nz++; mx = std::max<uint64_t>(mx, kv.second); }
++    std::fprintf(diag, "interval committed=%llu  at_fetch: mean=%.3f max=%llu  snapshot: total=%llu keys=%llu max=%llu mean_nonzero=%.3f  underflow=%llu\n",
++                 (unsigned long long)committed, iv_n ? (double)iv_sum / iv_n : 0.0, (unsigned long long)iv_max,
++                 (unsigned long long)tot, (unsigned long long)nz, (unsigned long long)mx, nz ? (double)tot / nz : 0.0,
++                 (unsigned long long)d_underflow);
++    iv_n = iv_sum = iv_max = 0;
++  }
++
++  void diag_end() {
++    uint64_t mism = 0, more_commits = 0, sumd = 0, maxd = 0, tot = 0;
++    for (auto& kv : fc) if (kv.second.first != kv.second.second) {
++      const uint64_t a = kv.second.first, b = kv.second.second, d = a > b ? a - b : b - a;
++      mism++; more_commits += b > a; sumd += d; maxd = std::max(maxd, d);
++    }
++    for (auto& kv : inflight) tot += kv.second;
++    std::fprintf(diag, "end fetch=%llu commit=%llu keys=%zu keys_fetch_ne_commit=%llu keys_commit_gt_fetch=%llu sum_abs_diff=%llu max_abs_diff=%llu underflow=%llu inflight_total=%llu\n",
++                 (unsigned long long)d_fetch, (unsigned long long)d_commit, fc.size(), (unsigned long long)mism,
++                 (unsigned long long)more_commits, (unsigned long long)sumd, (unsigned long long)maxd,
++                 (unsigned long long)d_underflow, (unsigned long long)tot);
++    static const char* bn[NB] = {"0", "1", "2-3", "4-7", "8-15", "16-63", "64+"};
++    for (int b = 0; b < NB; b++)
++      std::fprintf(diag, "inflight %-5s made=%llu right: last=%llu stride=%llu 2delta=%llu context=%llu\n", bn[b], (unsigned long long)b_made[b],
++                   (unsigned long long)b_right[b][0], (unsigned long long)b_right[b][1], (unsigned long long)b_right[b][2], (unsigned long long)b_right[b][3]);
++    for (int c = 0; c < 12; c++) if (c_made[c])
++      std::fprintf(diag, "class %-14s made=%llu right: last=%llu stride=%llu 2delta=%llu context=%llu\n", cInfo[c], (unsigned long long)c_made[c],
++                   (unsigned long long)c_right[c][0], (unsigned long long)c_right[c][1], (unsigned long long)c_right[c][2], (unsigned long long)c_right[c][3]);
++    std::fclose(diag);
++  }
++
++  void end() {
++    if (log) std::fclose(log);
++    if (diag) diag_end();
++    FILE* f = summary ? std::fopen(summary, "w") : stderr;
++    std::fprintf(f, "{\"version\": 2, \"cond\": %llu, \"miss\": %llu, \"active\": %llu, \"active_miss\": %llu, \"routed\": %llu, "
++                    "\"routed_miss\": %llu, \"logged\": %llu, \"vp_made\": %llu, \"vp_right\": [%llu, %llu, %llu, %llu]}\n",
++                 (unsigned long long)n_cond, (unsigned long long)n_miss, (unsigned long long)n_active, (unsigned long long)n_active_miss,
++                 (unsigned long long)n_routed, (unsigned long long)n_routed_miss, (unsigned long long)n_logged, (unsigned long long)vp_made,
++                 (unsigned long long)vp_right[0], (unsigned long long)vp_right[1], (unsigned long long)vp_right[2], (unsigned long long)vp_right[3]);
++    if (summary) std::fclose(f);
++  }
++};
++
++}  // namespace probe
++static probe::Probe cbp_probe;

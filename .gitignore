@@ -12,3 +12,4 @@ vcpkg/
 **/__pycache__/
 *.pyc
 .vscode/
+results/stagec/*.log.csv

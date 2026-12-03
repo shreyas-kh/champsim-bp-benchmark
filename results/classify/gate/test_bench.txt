@@ -1,0 +1,29 @@
+====================================================================================================
+STAGE-2 TEST BENCH (on the executions stage 1 routes)
+====================================================================================================
+26 traces, 10 benchmarks. Routed: 8.9% of executions, carrying 75.5% of all mispredictions;
+TAGE-SC-L accuracy on routed executions: 78.2%
+gain = (mispredictions fixed - new ones caused), as % of ALL mispredictions. LOBO = one table for unseen programs.
+
+upper bound, boosted trees on 17 signals (LOBO): fixed 3.59%  broken 3.48%  NET +0.12% of all mispredictions
+
+table state                                          bits  LOBO net   fixed  broken  profile
+TAGE prediction + confidence                            3    +0.00%   0.00%   0.00%   +0.00%
++ own last 4 outcomes                                   7    +0.00%   0.00%   0.00%   +0.00%
++ own last 8 outcomes                                  11    +0.00%   0.00%   0.00%   -0.37%
++ own miss history (4)                                  7    +0.00%   0.00%   0.00%   -0.01%
+pred + conf + SC flip + margin + local4                10    -0.00%   2.88%   2.88%   -0.05%
+pred + global 8                                         9    +0.00%   0.00%   0.00%   -0.40%
+pred + local 8 + global 4                              13    -0.06%   0.05%   0.11%   -0.61%
+
+greedy search (LOBO, no branch addresses):
+
+per-program tables (profile mode, branch-address hash allowed):
+  pc_hash only                                         10                             -2.73%
+  + alt_used                                           11                             -0.37%
+  + final_pred                                         12                             -0.29%
+  + global8                                            20                             -0.16%
+  + local2                                             22                             -0.11%
+  + bank                                               24                             -0.10%
+
+profile % is of the second-half mispredictions; LOBO % of all mispredictions.

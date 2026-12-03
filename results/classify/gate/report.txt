@@ -1,0 +1,152 @@
+====================================================================================================
+BRANCH GATE: recognising the branches that cause most mispredictions
+====================================================================================================
+26 traces, 10 benchmarks, 23,876 branches; 10,699 with >= 100 executions in the first half
+hard (cover 90% of 2nd-half mispredictions): 1389 branches, 5.82% of all branches
+mispredictions in branches with < 100 first-half executions (no early features): 3.4%
+hard set stability: 62% of 2nd-half hard branches were already hard in the 1st half,
+  carrying 96% of the hard mispredictions
+
+----------------------------------------------------------------------------------------------------
+1. WHAT IS COMMON: how well each feature alone separates hard branches (AUC, 0.5 = useless, 1 = perfect)
+----------------------------------------------------------------------------------------------------
+   'direction' says whether hard branches have higher (+) or lower (-) values. Medians: hard vs other branches.
+   feature                  AUC  dir   hard med  other med   (miss-related)
+   misses_per_kbr         0.959    +      0.164      0.000   *
+   alt_used               0.910    +      0.034      0.000   
+   tage_miss_rate         0.909    +      0.130      0.001   *
+   sc_override_rate       0.907    +      0.031      0.000   
+   miss_rate              0.906    +      0.118      0.001   *
+   miss_rate_highconf     0.905    +      0.066      0.000   *
+   conf_med               0.902    +      0.102      0.002   
+   allocs_per_exec        0.901    +      0.178      0.001   
+   H_global8              0.900    +      0.612      0.000   
+   H_local8               0.900    +      0.482      0.000   
+   provider_weak          0.896    +      0.095      0.002   
+   H_local4               0.887    +      0.640      0.000   
+   conf_high              0.886    -      0.721      0.992   
+   conf_low               0.867    +      0.098      0.003   
+   bias                   0.837    -      0.482      1.000   
+   H_outcome              0.836    +      0.825      0.000   
+   provider_long          0.831    +      0.019      0.001   
+   flip_rate              0.827    +      0.296      0.000   
+   provider_medium        0.827    +      0.708      0.032   
+   tage_alt_disagree      0.809    +      0.223      0.002   
+   provider_useful        0.789    +      0.237      0.001   
+   sc_margin              0.777    -      1.721      2.428   
+   execs_per_kbr          0.771    +      2.349      0.257   
+   provider_bimodal       0.770    -      0.008      0.500   
+   local8_gain            0.760    +      0.160      0.000   
+   exec                   0.755    +   5646.000    795.500   
+   global8_gain           0.731    +      0.088      0.000   
+   glob_miss_context      0.724    +      0.057      0.015   *
+   branch_density         0.700    -      5.733      8.123   
+   takeover_rate          0.670    +      0.005      0.001   
+   burst_lift             0.668    +      1.443      0.000   *
+   aliased_rate           0.667    +      0.004      0.001   
+   mean_abs_ctr           0.661    +      5.495      3.193   
+   provider_short         0.611    +      0.125      0.008   
+   mean_taken_run         0.576    +      3.253      1.792   
+   taken_rate             0.576    +      0.567      0.314   
+   mean_nottaken_run      0.563    -      2.097      4.925   
+   flip_vs_random         0.552    -      0.894      0.985   
+   misses_at_highconf     0.538    -      0.400      0.444   *
+   sc_override_acc        0.537    -      0.578      0.625   *
+   loop_used              0.508    +      0.000      0.000   
+
+   leave-one-benchmark-out AUC of combined models:
+   logistic, all features             AUC 0.926
+   boosted trees, all features        AUC 0.938
+   boosted trees, NO miss features    AUC 0.938
+   (the 'NO miss features' model asks: apart from 'it mispredicts a lot', is anything else typical of hard branches?)
+
+   readable tree WITHOUT miss features (what hard branches look like):
+   |--- H_global8 <= 0.06
+   |   |--- provider_long <= 0.49
+   |   |   |--- H_global8 <= 0.00
+   |   |   |   |--- class: False
+   |   |   |--- H_global8 >  0.00
+   |   |   |   |--- class: False
+   |   |--- provider_long >  0.49
+   |   |   |--- class: True
+   |--- H_global8 >  0.06
+   |   |--- sc_override_rate <= 0.00
+   |   |   |--- exec <= 13404.50
+   |   |   |   |--- class: False
+   |   |   |--- exec >  13404.50
+   |   |   |   |--- class: True
+   |   |--- sc_override_rate >  0.00
+   |   |   |--- execs_per_kbr <= 0.50
+   |   |   |   |--- class: True
+   |   |   |--- execs_per_kbr >  0.50
+   |   |   |   |--- class: True
+
+----------------------------------------------------------------------------------------------------
+2. THE GATE: a table holding B branches keeps the B highest-scoring per trace. Coverage = share of
+   ALL second-half mispredictions inside them (misprediction-weighted over traces)
+----------------------------------------------------------------------------------------------------
+   score                                  B=4     B=8    B=16    B=32    B=64
+   oracle (hindsight)                   43.6%   59.2%   71.4%   82.0%   91.2%
+   miss counter (1st half)              40.6%   58.5%   70.5%   80.8%   89.5%
+   miss rate (1st half)                  9.2%   18.8%   31.2%   57.3%   74.0%
+   logistic, all features               36.6%   53.1%   69.7%   80.1%   88.4%
+   boosted trees, all features          25.2%   38.3%   55.3%   78.4%   86.7%
+   boosted trees, NO miss features      31.1%   45.3%   59.7%   75.5%   87.2%
+
+----------------------------------------------------------------------------------------------------
+3. DETECTION DELAY: deciding after only the first K executions of each branch (coverage at B=16)
+----------------------------------------------------------------------------------------------------
+   K =    32:  miss counter  24.9%   boosted trees  48.2%
+   K =   128:  miss counter  35.3%   boosted trees  49.2%
+   K =   512:  miss counter  36.7%   boosted trees  46.1%
+   K =  2048:  miss counter  31.2%   boosted trees  49.3%
+
+----------------------------------------------------------------------------------------------------
+4. PHASES: how many hard branches are active at once (per 1/10 of the window) and how stable the set is
+----------------------------------------------------------------------------------------------------
+   trace                      median set  max set   overlap with previous tenth
+   600.perlbench_s-1273B               4        9                           24%
+   600.perlbench_s-210B                4        6                           35%
+   600.perlbench_s-570B                6        8                           41%
+   602.gcc_s-1850B                     2        3                           74%
+   602.gcc_s-2375B                   256      839                           21%
+   602.gcc_s-734B                      4        8                           66%
+   605.mcf_s-1554B                     3        3                          100%
+   605.mcf_s-472B                      3        4                           83%
+   605.mcf_s-994B                      5        8                           69%
+   620.omnetpp_s-141B                 10       11                           89%
+   620.omnetpp_s-874B                  9       10                           80%
+   623.xalancbmk_s-10B                42       52                           67%
+   623.xalancbmk_s-202B                2        3                           93%
+   623.xalancbmk_s-592B               14      173                           63%
+   625.x264_s-12B                      7       10                           93%
+   625.x264_s-20B                     22       97                           50%
+   625.x264_s-39B                     80       96                           61%
+   631.deepsjeng_s-928B              169      188                           72%
+   641.leela_s-1083B                  69       74                           89%
+   641.leela_s-149B                   73      173                           85%
+   641.leela_s-602B                   77       78                           92%
+   648.exchange2_s-1712B              12       13                           85%
+   648.exchange2_s-584B               12      258                           66%
+   648.exchange2_s-72B                12      286                           77%
+   657.xz_s-2302B                     25       27                           91%
+   657.xz_s-4994B                     15       20                           85%
+   657.xz_s-56B                        0        0                          nan%
+   set = branches covering 90% of that tenth's mispredictions; overlap = Jaccard similarity with the previous tenth
+
+----------------------------------------------------------------------------------------------------
+5. AMONG HARD BRANCHES (391 with labels): which features separate 'fixable' from 'history-hopeless'?
+----------------------------------------------------------------------------------------------------
+   local8_gain            0.693    +
+   sc_margin              0.670    +
+   provider_bimodal       0.624    +
+   alt_used               0.609    -
+   global8_gain           0.600    +
+   taken_rate             0.599    +
+   mean_taken_run         0.595    +
+   conf_low               0.593    -
+   miss_rate              0.592    -
+   provider_weak          0.592    -
+   miss_rate_highconf     0.591    -
+   provider_short         0.586    +
+   fixable = offline trees remove >= 10% of its mispredictions, or a 16x TAGE net-removes >= 30%

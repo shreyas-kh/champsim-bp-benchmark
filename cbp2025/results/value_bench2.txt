@@ -1,0 +1,76 @@
+====================================================================================================
+CBP2025 STAGE-2 BENCH v2: realistic value prediction
+====================================================================================================
+75 traces. Gate: routed 14.4% of conditional branches, covering 75.0% of mispredictions (active: 83.4%)
+value-predictor accuracy over ALL value-producing instructions: last value 41.0%, stride 42.7%, 2-delta stride 46.9%, context (order 2) 45.6%
+
+A2. value-predictor accuracy on the compare operands (leaves) of ROUTED branches only
+    coverage = share of leaves at that confidence, accuracy = share of those predicted exactly
+   leaves with a prediction: 94141501 leaves
+   predictor                       accuracy  cov conf>=6  acc conf>=6  cov conf=7  acc conf=7
+   last value                         23.8%         8.4%        85.9%        7.9%       87.3%
+   stride                             19.5%         9.9%        78.1%        9.4%       79.1%
+   2-delta stride                     26.3%        10.7%        76.9%       10.0%       78.1%
+   context (order 2)                  25.6%         9.7%        81.3%        9.0%       83.2%
+   most confident of the four         27.6%        12.7%        74.5%       11.7%       76.0%
+   leaves not ready (prediction used): 82270796 leaves
+   predictor                       accuracy  cov conf>=6  acc conf>=6  cov conf=7  acc conf=7
+   last value                         20.8%         6.0%        79.3%        5.4%       81.0%
+   stride                             16.0%         7.5%        69.2%        6.9%       70.0%
+   2-delta stride                     22.9%         8.3%        68.4%        7.6%       69.3%
+   context (order 2)                  23.4%         7.4%        74.8%        6.7%       76.8%
+   most confident of the four         24.4%        10.3%        66.9%        9.3%       68.1%
+
+B. on routed MISPREDICTIONS: how often the usable leaf values give the correct relation (a<b, a=b, ...)
+   oracle                          100.0%
+   last value                       47.9%
+   stride                           42.7%
+   2-delta stride                   47.1%
+   context (order 2)                47.2%
+   most confident of the four       48.5%
+
+B2. relation right on routed mispredictions, by in-flight count of the not-ready leaves
+    (largest over the branch's leaves, counted at the leaf's fetch, 'all leaves ready' needs no prediction)
+   in flight            share      last value          stride  2-delta stride         context  most confident
+   all leaves ready      3.5%          100.0%          100.0%          100.0%          100.0%          100.0%
+   0 in flight          48.6%           45.3%           40.5%           45.3%           45.8%           46.2%
+   1-3 in flight        32.0%           46.8%           40.5%           45.1%           46.4%           47.1%
+   4-15 in flight       13.8%           47.1%           40.9%           45.0%           42.3%           47.2%
+   16+ in flight         2.1%           43.9%           43.0%           46.1%           38.2%           45.5%
+
+B3. relation right on routed mispredictions, by whether the leaf values were exact
+   predictor                       values exact  rel right  value wrong  rel right  added by relation
+   last value                             14.7%     100.0%        85.3%      38.9%              33.2%
+   stride                                  9.6%     100.0%        90.4%      36.6%              33.1%
+   2-delta stride                         15.1%     100.0%        84.9%      37.7%              32.0%
+   context (order 2)                      13.8%     100.0%        86.2%      38.8%              33.5%
+   most confident of the four             16.6%     100.0%        83.4%      38.3%              31.9%
+   (value wrong = at least one leaf neither ready nor predicted exactly. 'added by relation' = misses where a value
+    is wrong but the relation is still right, as a share of all routed misses: the gain over needing exact values)
+
+C. per-program tables (first half -> second half), net gain as % of all mispredictions (second-half base, approx.)
+   leaf values from                       relation only     relation + confidence
+   oracle                           +54.91% (fix 57.2)      +54.91% (fix 57.2)
+   last value                        +0.28% (fix  2.0)       +1.09% (fix  2.6)
+   stride                            +0.62% (fix  2.6)       +1.54% (fix  3.0)
+   2-delta stride                    +0.93% (fix  3.0)       +1.65% (fix  3.6)
+   context (order 2)                 +0.47% (fix  2.4)       +1.26% (fix  2.9)
+   most confident of the four        +0.44% (fix  2.5)       +1.52% (fix  3.2)
+
+   per category, relation + confidence (net % of the category's mispredictions):
+     category            oracle      last value          stride  2-delta stride         context  most confident
+     compress           +66.22%          +1.00%          +1.41%          +1.47%          +1.24%          +1.62%
+     fp                 +59.35%          +1.89%          +1.86%          +2.16%          +1.65%          +2.02%
+     infra              +48.85%          -1.37%          +0.21%          -1.49%          -1.23%          -0.87%
+     int                +52.27%          +1.53%          +1.83%          +2.36%          +1.80%          +1.97%
+
+D. ONE FIXED DESIGN FOR ALL PROGRAMS: online per-branch mini-tables + an offline-trained universal policy
+   leaves from oracle                       [leave one category out] fixed 60.69%  broken  0.86%  NET +59.83% of all mispredictions
+      per category (net % of the category's mispredictions): compress +68.85%, fp +59.62%, infra +73.47%, int +53.96%
+   leaves from oracle                       [5 folds of traces     ] fixed 60.83%  broken  0.93%  NET +59.90% of all mispredictions
+      per category (net % of the category's mispredictions): compress +68.85%, fp +59.76%, infra +73.47%, int +54.05%
+   leaves from most confident of the four   [leave one category out] fixed  1.83%  broken  1.13%  NET  +0.70% of all mispredictions
+      per category (net % of the category's mispredictions): compress +0.66%, fp +0.73%, infra +0.28%, int +0.82%
+   leaves from most confident of the four   [5 folds of traces     ] fixed  1.96%  broken  1.18%  NET  +0.78% of all mispredictions
+      per category (net % of the category's mispredictions): compress +0.54%, fp +0.89%, infra +0.30%, int +0.94%
+   (whole traces; the mini-tables warm up online; the policy has 128 states x 1 bit)

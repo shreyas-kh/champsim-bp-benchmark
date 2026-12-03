@@ -1,0 +1,13 @@
+75 traces. Storage: baseline TAGE-SC-L 524,615 bits (64.04 KB). iso TAGE-SC-L 737,607 bits (+212,992 = +26.00 KB,
+14 low + 30 high banks instead of 10 + 20). Stage 2 adds 212,830 bits (+25.98 KB) on top of the baseline.
+
+category     n  base MPKI   iso MPKI  iso chg   S2 MPKI   S2 chg  iso cut   S2 cut  S2 vs iso  S2 wins
+compress     8     2.8826     2.8729   -0.33%    2.8048   -2.70%   +0.34%   +1.25%     -2.37%    7/8
+fp          14     4.0838     4.0471   -0.90%    4.0607   -0.57%   +1.00%   +0.62%     +0.33%    6/14
+infra       16     2.6147     2.5977   -0.65%    2.5926   -0.84%   +0.67%   +0.81%     -0.20%    9/16
+int         37     4.6348     4.5121   -2.65%    4.5870   -1.03%   +2.47%   +1.29%     +1.66%   13/37
+ALL         75     3.9141     3.8420   -1.84%    3.8732   -1.05%   +1.68%   +1.12%     +0.81%   35/75
+
+chg = change in mean MPKI vs baseline. cut = mispredictions removed vs baseline, summed over traces.
+S2 vs iso = stage-2 MPKI relative to iso TAGE-SC-L MPKI (negative = stage 2 better).
+S2 wins = traces where stage 2 has fewer misses than iso TAGE-SC-L.

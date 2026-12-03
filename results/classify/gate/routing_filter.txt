@@ -1,0 +1,34 @@
+====================================================================================================
+ROUTING FILTER inside active gated branches  (gate: counter, N=32, ageing 65,536)
+====================================================================================================
+26 traces, pooled over all executions and mispredictions after warm-up
+filter                                     routed  coverage    kept  precision
+all active executions (gate only)           28.6%     82.9%    100%       7.4%
+TAGE not high confidence                     4.3%     51.6%     62%      31.0%
+SC overrode                                  1.0%     15.2%     18%      40.0%
+alternate prediction used                    0.6%      9.1%     11%      36.6%
+SC margin below threshold                    3.4%     49.2%     59%      37.4%
+provider weak                                1.4%     19.1%     23%      34.7%
+branch missed last time                      2.1%     25.1%     30%      30.3%
+branch missed in last 4                      5.6%     55.7%     67%      25.5%
+branch missed in last 8                      7.8%     68.1%     82%      22.4%
+any miss in last 16 branches                 9.1%     62.8%     76%      17.6%
+unsettled (not conf | SC | alt)              4.4%     53.2%     64%      31.1%
+unsettled or missed in last 4                7.4%     70.9%     85%      24.7%
+unsettled or missed in last 8                8.9%     75.8%     91%      21.8%
+not conf or missed in last 8                 8.9%     75.5%     91%      21.8%
+SC margin < 1 or missed in last 8            8.3%     73.7%     89%      22.7%
+routed = of all executions; coverage = of all mispredictions; kept = of the gate's own coverage; precision = TAGE miss rate on routed
+
+learned filter (boosted trees on 16 signals, leave-one-benchmark-out): AUC 0.902
+keep top share of active executions        routed  coverage    kept  precision
+top 100%                                    28.6%     82.8%    100%       7.4%
+top 75%                                     21.4%     82.7%    100%       9.9%
+top 50%                                     14.3%     81.4%     98%      14.6%
+top 35%                                     10.0%     79.5%     96%      20.4%
+top 25%                                      7.1%     75.3%     91%      27.0%
+top 15%                                      4.3%     61.0%     74%      36.5%
+top 10%                                      2.9%     46.2%     56%      41.4%
+top 5%                                       1.4%     25.6%     31%      46.0%
+
+VERDICT: KEEP a filter. Routing half the active executions keeps 98% of the gate's mispredictions.

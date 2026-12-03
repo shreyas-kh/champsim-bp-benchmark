@@ -1,0 +1,183 @@
+====================================================================================================
+A. WHY TAGE-SC-L MISPREDICTS: attribution of second-half mispredictions
+====================================================================================================
+trace                         misp(h2)         cold     capacity    corrector    learnable  unexplained  big new  cap net
+600.perlbench_s-1273B           13,071         1.4%        18.9%         6.0%         1.3%        72.3%    12.4%     6.7%
+600.perlbench_s-210B            18,028         0.3%        19.1%         5.4%         0.9%        74.3%    12.9%     6.2%
+600.perlbench_s-570B            15,523         0.7%        15.8%         5.3%         1.3%        76.9%    10.3%     5.6%
+602.gcc_s-1850B                    757         0.0%         3.2%        11.5%         0.0%        85.3%     3.2%     0.0%
+602.gcc_s-2375B                 86,367         4.7%        36.0%         6.0%         0.9%        52.4%    22.1%    16.1%
+602.gcc_s-734B                   2,035         0.3%         5.7%        11.3%         3.1%        79.6%     6.1%    -0.5%
+605.mcf_s-1554B                 18,940         0.0%        60.3%        10.9%         6.6%        22.2%    19.5%    40.7%
+605.mcf_s-472B                  25,951         0.0%        21.7%         8.9%         1.7%        67.7%    18.1%     3.5%
+605.mcf_s-994B                 352,380         0.0%         8.4%        17.6%         2.1%        71.9%     7.9%     0.4%
+620.omnetpp_s-141B              80,173         0.2%        23.8%        11.8%         8.1%        56.2%    19.8%     4.1%
+620.omnetpp_s-874B              76,537         0.3%        21.7%        13.0%         6.7%        58.3%    20.8%     0.9%
+623.xalancbmk_s-10B              8,048         1.1%        32.5%         5.0%         4.0%        57.5%    12.7%    20.1%
+623.xalancbmk_s-202B               343         0.0%         9.6%         2.9%         0.0%        87.5%     8.7%     0.9%
+623.xalancbmk_s-592B             9,069         0.2%        14.4%         8.3%         5.4%        71.8%    12.0%     2.4%
+625.x264_s-12B                   2,828         0.0%        11.0%        16.3%         8.1%        64.6%     9.6%     1.4%
+625.x264_s-20B                   1,951         4.3%         7.3%        18.0%         1.4%        69.0%     8.2%    -0.1%
+625.x264_s-39B                  21,999         1.0%        18.3%        10.0%         5.4%        65.3%    15.7%     2.9%
+631.deepsjeng_s-928B            95,843         0.2%        37.5%         7.7%         3.0%        51.4%    25.8%    11.8%
+641.leela_s-1083B              250,464         0.0%        33.8%         6.0%         2.9%        57.4%    20.7%    13.0%
+641.leela_s-149B               241,721         0.0%        35.4%         5.5%         3.9%        55.2%    21.6%    13.8%
+641.leela_s-602B               207,535         0.0%        35.0%         5.7%         4.9%        54.4%    21.3%    13.7%
+648.exchange2_s-1712B           10,035         0.0%        47.6%        10.3%         3.6%        38.5%    27.5%    20.1%
+648.exchange2_s-584B            12,833         0.0%        52.5%         9.0%         6.0%        32.5%    28.3%    24.1%
+648.exchange2_s-72B             17,438         8.6%        38.9%         8.7%         2.1%        41.6%    23.6%    16.9%
+657.xz_s-2302B                 252,349         0.0%        24.9%        11.1%         6.6%        57.3%    21.5%     3.4%
+657.xz_s-4994B                 318,470         0.1%        27.4%        16.0%         7.2%        49.4%    23.1%     4.3%
+ALL (count-weighted)         2,140,688         0.3%        27.0%        10.7%         4.4%        57.6%
+ALL (each trace equal)                         0.9%        25.4%         9.5%         3.7%        60.4%
+16x TAGE, net (fixed minus new errors), traces with an aligned big run: 7.9% of mispredictions
+note: 'learnable' only covers the hardest branches, so it is a lower bound; 'big new' = mispredictions the big TAGE adds;
+      'capacity' counts every misprediction the big TAGE avoids, which includes luck on random-like branches; 'cap net' is the honest gain
+
+====================================================================================================
+B. HARD BRANCHES (410 branches over 27 traces)
+====================================================================================================
+share of hard-branch mispredictions, by behaviour (rows) and what could fix them (columns):
+cause                    SC/loop overrides  history-exhausted  learnable from history  more TAGE capacity   ALL
+behaviour                                                                                                      
+50/50, random-like                     0.0               46.5                     2.0                 1.9  50.4
+biased, rare exceptions                0.0                6.4                     1.3                 0.4   8.0
+moderately biased                      0.0                8.6                     0.3                 2.2  11.1
+patterned: alternating                 0.0                1.5                     0.6                 0.5   2.6
+patterned: runs                        0.0               20.6                     5.9                 1.3  27.8
+ALL                                    0.0               83.5                    10.1                 6.4 100.0
+
+number of branches:
+cause                    SC/loop overrides  history-exhausted  learnable from history  more TAGE capacity  All
+behaviour                                                                                                     
+50/50, random-like                       0                 57                       5                  11   73
+biased, rare exceptions                  0                 66                      12                  11   89
+moderately biased                        0                 40                       5                   9   54
+patterned: alternating                   0                 16                       8                   9   33
+patterned: runs                          1                109                      41                  10  161
+All                                      1                288                      71                  50  410
+rules: behaviour from taken rate and flips vs a random sequence (runs < 0.85 < random < 1.15 < alternating);
+       cause = first of: 16x TAGE net-fixes >= 30% | offline trees net-fix >= 10% | >= 30% are SC/loop overrides | else history-exhausted
+
+k-means clusters vs rule classes (rows: cluster, cells: number of branches) -- agreement means the classes are real:
+behaviour  50/50, random-like  biased, rare exceptions  moderately biased  patterned: alternating  patterned: runs
+cluster                                                                                                           
+0                          38                        0                  2                       7               14
+1                           2                       49                  9                      10               12
+2                           4                        8                  4                       7               14
+3                           0                       25                  7                       3                8
+4                           2                        0                  0                       0               69
+5                          27                        7                 32                       6               44
+
+cluster centres (median of each feature):
+         taken_rate  flip_vs_random  final_acc  burst_lift  long_provider_in_misses  highconf_in_misses  sc_flip_rate  takeover_in_misses  aliased_rate  mispred_rate
+cluster                                                                                                                                                              
+0              0.51            1.00       0.69        1.05                     0.01                0.31          0.15                0.00          0.00          0.31
+1              0.89            1.02       0.98        2.17                     0.67                0.49          0.01                0.00          0.00          0.02
+2              0.65            0.98       0.92        1.62                     0.03                0.40          0.02                0.02          0.02          0.08
+3              0.06            1.00       0.97        2.22                     0.47                0.56          0.00                0.00          0.00          0.03
+4              0.52            0.46       0.93        2.57                     0.40                0.37          0.03                0.00          0.00          0.07
+5              0.69            0.89       0.83        1.33                     0.01                0.42          0.04                0.01          0.01          0.17
+
+decision tree: which branches are 'fixable' (cause is not history-exhausted)
+|--- flip_vs_random <= 1.05
+|   |--- flip_vs_random <= 0.75
+|   |   |--- taken_rate <= 0.82
+|   |   |   |--- class: 0
+|   |   |--- taken_rate >  0.82
+|   |   |   |--- class: 1
+|   |--- flip_vs_random >  0.75
+|   |   |--- aliased_rate <= 0.00
+|   |   |   |--- class: 0
+|   |   |--- aliased_rate >  0.00
+|   |   |   |--- class: 0
+|--- flip_vs_random >  1.05
+|   |--- takeover_in_misses <= 0.00
+|   |   |--- mispred_rate <= 0.11
+|   |   |   |--- class: 1
+|   |   |--- mispred_rate >  0.11
+|   |   |   |--- class: 0
+|   |--- takeover_in_misses >  0.00
+|   |   |--- taken_rate <= 0.76
+|   |   |   |--- class: 1
+|   |   |--- taken_rate >  0.76
+|   |   |   |--- class: 0
+
+
+hardest 15 branches suite-wide:
+             trace     pc  mispred  taken_rate  flip_vs_random  final_acc  learner_net_share  capacity_net  cat_corrector               behaviour             cause
+    605.mcf_s-994B 40638e   233732        0.44            0.90       0.68               0.01          0.00           0.24      50/50, random-like history-exhausted
+    605.mcf_s-994B 406fae   209642        0.47            0.90       0.69               0.02          0.00           0.24      50/50, random-like history-exhausted
+    605.mcf_s-994B 402453    73862        0.06            0.62       0.95              -0.33          0.00           0.09         patterned: runs history-exhausted
+    605.mcf_s-994B 40245a    68325        0.08            0.43       0.95              -0.73         -0.00           0.08         patterned: runs history-exhausted
+620.omnetpp_s-141B 471355    67566        0.40            1.07       0.74               0.06         -0.01           0.16      50/50, random-like history-exhausted
+    657.xz_s-2302B 40e097    63865        0.86            0.99       0.88               0.03          0.03           0.06 biased, rare exceptions history-exhausted
+    657.xz_s-2302B 40dc85    63815        0.77            1.06       0.84               0.07          0.05           0.07       moderately biased history-exhausted
+620.omnetpp_s-874B 471355    63131        0.34            0.89       0.76               0.05         -0.01           0.16      50/50, random-like history-exhausted
+    657.xz_s-4994B 4140f8    60885        0.54            1.02       0.55               0.03          0.02           0.20      50/50, random-like history-exhausted
+    657.xz_s-4994B 4141bc    60563        0.54            1.02       0.55               0.03          0.02           0.19      50/50, random-like history-exhausted
+    657.xz_s-4994B 413eb5    60428        0.54            1.03       0.55               0.03          0.01           0.18      50/50, random-like history-exhausted
+    657.xz_s-4994B 414344    60402        0.54            1.03       0.55               0.02          0.01           0.18      50/50, random-like history-exhausted
+    657.xz_s-4994B 414034    60349        0.54            1.02       0.55               0.03          0.01           0.19      50/50, random-like history-exhausted
+    657.xz_s-4994B 414280    60298        0.54            1.02       0.55               0.03          0.02           0.18      50/50, random-like history-exhausted
+    657.xz_s-4994B 413f73    60126        0.54            1.03       0.55               0.03          0.00           0.19      50/50, random-like history-exhausted
+
+====================================================================================================
+C. STATE SEARCH: which signals tell us the final prediction is about to be wrong
+====================================================================================================
+26 traces, 10 benchmarks. Gain = mispredictions fixed minus new ones caused by flipping, % of all mispredictions.
+  LOBO    : table learned on the other benchmarks, scored on the held-out one (a fixed circuit)
+  profile : table learned on the first half of the same trace, scored on the second (a per-program table)
+  TAGE signals only          bits 13   LOBO +0.18%   profile +0.18%
+  all signals                bits 21   LOBO -0.09%   profile -0.07%
+
+greedy forward selection (by LOBO gain):
+  + tage_conf            bits  2   LOBO +0.00%   profile +0.00%
+
+states where flipping pays most (pooled over all traces):
+
+most error-prone states with all signals (pooled, states seen >= 1,000 times): flipping pays only above 50% wrong
+  wrong  54.6% of     1,008   tage_conf=1, provider_bank=2, sc_margin=0, sc_flipped=0, loop_used=0, tage_alt_disagree=1, alt_is_bimodal=0, provider_weak=0, provider_useful=1, final_pred=0, pc_missed_last=0, pc_misses_last8=1, pc_last2_outcomes=3, glob_miss_last4=0, glob_misses_last16=2
+  wrong  54.0% of     1,062   tage_conf=3, provider_bank=2, sc_margin=0, sc_flipped=0, loop_used=0, tage_alt_disagree=1, alt_is_bimodal=0, provider_weak=0, provider_useful=1, final_pred=0, pc_missed_last=0, pc_misses_last8=0, pc_last2_outcomes=3, glob_miss_last4=0, glob_misses_last16=0
+  wrong  53.1% of     1,706   tage_conf=1, provider_bank=2, sc_margin=0, sc_flipped=0, loop_used=0, tage_alt_disagree=1, alt_is_bimodal=0, provider_weak=0, provider_useful=1, final_pred=0, pc_missed_last=0, pc_misses_last8=2, pc_last2_outcomes=3, glob_miss_last4=0, glob_misses_last16=2
+  wrong  52.7% of     1,092   tage_conf=1, provider_bank=2, sc_margin=0, sc_flipped=0, loop_used=0, tage_alt_disagree=1, alt_is_bimodal=0, provider_weak=0, provider_useful=1, final_pred=0, pc_missed_last=0, pc_misses_last8=0, pc_last2_outcomes=3, glob_miss_last4=1, glob_misses_last16=2
+  wrong  52.6% of     1,237   tage_conf=3, provider_bank=2, sc_margin=2, sc_flipped=0, loop_used=0, tage_alt_disagree=1, alt_is_bimodal=0, provider_weak=0, provider_useful=1, final_pred=0, pc_missed_last=0, pc_misses_last8=2, pc_last2_outcomes=3, glob_miss_last4=0, glob_misses_last16=1
+
+----------------------------------------------------------------------------------------------------
+C2. PER-BRANCH OFFLINE TABLE (the professors' table, loaded per program)
+    state always includes a 10-bit hash of the branch address; learned on the first half, scored on the second
+----------------------------------------------------------------------------------------------------
+  pc_hash only                       bits 10   profile +0.01%
+  table: 2^10 one-bit entries (flip / keep)
+
+====================================================================================================
+D. DO MISPREDICTIONS CLUSTER, AND DOES ONE BRANCH HURT ANOTHER?
+====================================================================================================
+trace                           k=1    k=2    k=4    k=8   k=16   k=64  P(m|m) same pc  P(m|hit)  after takeover  aliased
+600.perlbench_s-1273B           2.0    7.3    5.7    2.1    2.5    1.4           22.8%     0.45%           0.04%    0.55%
+600.perlbench_s-210B            0.8    4.0    4.0    1.6    0.8    0.8           11.2%     0.65%           0.06%    0.26%
+600.perlbench_s-570B            0.8    5.5    3.1    1.7    2.1    1.2           16.3%     0.53%           0.07%    0.25%
+602.gcc_s-1850B               527.0  279.5  123.8   51.9   24.0    0.0           34.4%     0.01%           0.00%    0.00%
+602.gcc_s-2375B                 4.3    4.1    3.7    3.2    2.9    2.3           18.9%     1.87%           1.65%    2.13%
+602.gcc_s-734B                 53.4  128.9  105.1   30.6   74.1   47.3           24.0%     0.04%           0.02%    0.00%
+605.mcf_s-1554B                 2.6    5.4    4.2    4.1    8.8    5.6           11.6%     0.51%           0.13%    0.27%
+605.mcf_s-472B                  0.5    2.9    3.3    1.9    1.7    1.3           11.7%     0.83%           0.06%    0.21%
+605.mcf_s-994B                  0.2    0.3    0.5    0.3    2.7    1.1           36.5%     5.76%           0.19%    1.57%
+620.omnetpp_s-141B              2.3    0.7    1.3    2.3    2.9    1.1           27.6%     1.81%           0.24%    1.42%
+620.omnetpp_s-874B              2.2    0.7    1.2    2.5    2.9    1.0           29.4%     1.69%           0.20%    1.60%
+623.xalancbmk_s-10B            32.5   38.9   22.1   15.3   11.1   14.4           10.8%     0.14%           0.11%    0.06%
+623.xalancbmk_s-202B          278.0  963.8   37.1    0.0    0.0  240.9            7.9%     0.01%           0.00%    0.00%
+623.xalancbmk_s-592B           31.7   24.9   34.3   19.7   16.1   11.4           12.7%     0.17%           0.11%    0.22%
+625.x264_s-12B                 17.3    6.7    7.5    5.2    1.4    0.3           25.4%     0.27%           0.03%    0.05%
+625.x264_s-20B                 83.2   74.0   41.5    7.7   16.8    4.0           32.9%     0.18%           0.19%    0.27%
+625.x264_s-39B                  4.5    4.8    4.6    4.1    3.5    3.0           28.5%     2.03%           0.79%    3.49%
+631.deepsjeng_s-928B            2.4    2.2    1.7    1.6    1.4    1.2           19.3%     3.25%           1.02%    2.15%
+641.leela_s-1083B               1.3    1.0    1.2    1.1    1.2    1.1           26.9%     7.96%           1.09%    4.05%
+641.leela_s-149B                1.7    1.2    1.4    1.3    1.4    1.3           27.3%     6.60%           0.98%    2.70%
+641.leela_s-602B                1.6    1.1    1.4    1.3    1.4    1.3           26.3%     6.28%           1.01%    2.79%
+648.exchange2_s-1712B           4.2    9.0    5.5    3.7    1.1    4.3            3.5%     0.29%           0.17%    0.24%
+648.exchange2_s-584B            6.5    7.7    5.3    6.7    4.5    3.3            6.0%     0.50%           0.28%    0.65%
+648.exchange2_s-72B             7.1    9.8    5.5    7.0    4.3    3.8            6.7%     0.42%           0.44%    0.53%
+657.xz_s-2302B                  1.1    1.3    1.8    1.5    1.4    1.1           26.0%     7.16%           0.72%    1.28%
+657.xz_s-4994B                  0.5    1.9    1.5    1.0    0.7    0.7           40.8%    13.34%           0.45%    1.16%
+k columns: P(miss at t | miss at t-k) / P(miss).  'after takeover': share of mispredictions right after another branch took the entry.
